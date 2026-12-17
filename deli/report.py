@@ -7,15 +7,17 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import quote, urlparse, urlunparse
 
 import orjson
 from jinja2 import Environment, PackageLoader, select_autoescape
+from markupsafe import Markup
 
 from . import __author__ as deli_author
 from . import __email__ as deli_email
 from . import __version__ as deli_version
-from .metrics import MetricsCollector
+from .integrations import enrich
+from .metrics import MetricsCollector, sla_violations
 from .models import AggregateMetrics, RunConfig
 
 # Footer developer links (repo from pyproject; update if moved)
@@ -46,13 +48,15 @@ def mask_url(url: str, max_path_length: int = 120) -> str:
         return url
     try:
         parsed = urlparse(url)
-        # Keep scheme, netloc, path; drop query and fragment
-        clean = urlunparse((parsed.scheme, parsed.netloc, parsed.path or "", "", "", ""))
+        # Strip user information as well as query and fragment.
+        clean = urlunparse(
+            (parsed.scheme, parsed.netloc.rsplit("@", 1)[-1], parsed.path or "", "", "", "")
+        )
         if len(clean) > max_path_length:
             clean = clean[: max_path_length - 3] + "..."
         return clean
     except Exception:
-        return url[:max_path_length] + ("..." if len(url) > max_path_length else "")
+        return REDACTED_PLACEHOLDER
 
 
 def mask_error_message(msg: str | None, max_length: int = 200) -> str:
@@ -60,7 +64,7 @@ def mask_error_message(msg: str | None, max_length: int = 200) -> str:
     if not msg:
         return ""
     # Redact URL-like substrings
-    msg = re.sub(r"https?://[^\s]+", REDACTED_PLACEHOLDER, msg)
+    msg = re.sub(r"https?://[^\s]+", REDACTED_PLACEHOLDER, msg, flags=re.IGNORECASE)
     if len(msg) > max_length:
         return msg[: max_length - 3] + "..."
     return msg
@@ -81,62 +85,158 @@ RAW_DATA_JSON_SUFFIX = "_raw.json"
 def _serialize(obj: Any) -> str:
     """JSON-serialize for HTML embedding (orjson). Safe for script context (no </script>)."""
     s = orjson.dumps(obj).decode("utf-8")
-    return s.replace("</", "<\\/")
+    return s.replace("<", "\\u003c")
 
 
-def _compute_violations(agg: "AggregateMetrics", config: RunConfig) -> list[str]:
-    """Compute SLA violations from pre-computed aggregate (no re-aggregation)."""
-    violations: list[str] = []
-    if config.sla_p95_ms is not None and agg.p95_ms > config.sla_p95_ms:
-        violations.append(f"P95 response time {agg.p95_ms:.1f}ms exceeds SLA {config.sla_p95_ms}ms")
-    if config.sla_p99_ms is not None and agg.p99_ms > config.sla_p99_ms:
-        violations.append(f"P99 response time {agg.p99_ms:.1f}ms exceeds SLA {config.sla_p99_ms}ms")
-    if config.sla_error_rate_pct is not None and agg.error_rate_pct > config.sla_error_rate_pct:
-        violations.append(
-            f"Error rate {agg.error_rate_pct:.2f}% exceeds SLA {config.sla_error_rate_pct}%"
-        )
-    return violations
+def _number(value: float) -> Markup:
+    """Keep readable numeric fallbacks for print and JS-free viewing."""
+    digits = 4 if 0 < abs(value) < 0.01 or 99.99 < value < 100 else 2
+    en = f"{value:,.{digits}f}".rstrip("0").rstrip(".")
+    tr = en.translate(str.maketrans(".,", ",."))
+    if en == tr:
+        return Markup.escape(en)
+    return Markup('<span data-tr="{}">{}</span>').format(tr, en)
 
 
-def _build_test_assessments(
-    agg: "AggregateMetrics",
+def render_report(
+    output: Path,
+    summary: dict[str, Any],
+    config: Any,
+    timeline: list[dict[str, Any]],
+    **extra: Any,
+) -> None:
+    """Shared, self-contained shell for both report types."""
+    env = Environment(loader=PackageLoader("deli", "templates"), autoescape=select_autoescape())
+    env.filters["number"] = _number
+    template = env.get_template("stress_report.html" if "phases" in summary else "report.html")
+    html = template.render(
+        data=summary,
+        config=config,
+        payload=_serialize({"summary": summary, "timeline": timeline, **extra}),
+        version=deli_version,
+        generated_at=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        python_version=sys.version.split()[0],
+        author=deli_author,
+        email=deli_email,
+        linkedin=FOOTER_LINKEDIN_URL,
+        github=FOOTER_GITHUB_REPO_URL,
+        echarts_script=_get_echarts_script(),
+        **extra,
+    )
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(html, encoding="utf-8")
+
+
+def _load_summary(
+    collector: MetricsCollector,
+    agg: AggregateMetrics,
     config: RunConfig,
-    violations: list[str],
-) -> list[str]:
-    """Build human-readable evaluations and comments based on test results."""
-    assessments: list[str] = []
-    if agg.total_requests == 0:
-        assessments.append(
-            "No requests were recorded; check target availability and test configuration."
+    collection_name: str,
+    start_dt: datetime | None,
+    end_dt: datetime | None,
+    scenario_label: str | None,
+) -> dict[str, Any]:
+    violations = sla_violations(agg, config)
+    scenario_str = scenario_label or config.scenario.value
+    low, high, std = collector.response_time_summary()
+    endpoints = []
+    for key, ep in sorted(
+        collector.endpoint_aggregates().items(), key=lambda x: -x[1].total_requests
+    ):
+        method, _, url = key.partition(" ")
+        endpoints.append(
+            {
+                "method": method,
+                "url": mask_url(url),
+                "total": ep.total_requests,
+                "success": ep.successful_requests,
+                "failed": ep.failed_requests,
+                "tps": round(ep.tps, 2),
+                "avg_ms": round(ep.avg_response_time_ms, 2),
+                "p50_ms": round(ep.p50_ms, 2),
+                "p95_ms": round(ep.p95_ms, 2),
+                "p99_ms": round(ep.p99_ms, 2),
+                "error_pct": round(ep.error_rate_pct, 4),
+            }
         )
-        return assessments
-    if violations:
-        assessments.append("SLA thresholds were exceeded; review capacity or optimization.")
-    if agg.success_rate_pct >= 99:
-        assessments.append("Success rate is excellent (≥99%); system is stable under load.")
-    elif agg.success_rate_pct >= 95:
-        assessments.append("Success rate is good (≥95%); minor errors may warrant follow-up.")
-    elif agg.success_rate_pct >= 80:
-        assessments.append("Success rate is acceptable but error rate should be investigated.")
-    else:
-        assessments.append("Low success rate; prioritize failure analysis and stability fixes.")
-    if config.sla_p95_ms is not None and agg.p95_ms <= config.sla_p95_ms and agg.total_requests > 0:
-        assessments.append(
-            f"P95 latency ({agg.p95_ms:.1f} ms) is within SLA ({config.sla_p95_ms} ms)."
+    errors: dict[str, int] = {}
+    for message, count in agg.top_errors.items():
+        clean = mask_error_message(message)
+        errors[clean] = errors.get(clean, 0) + count
+    summary = {
+        "collection_name": collection_name,
+        "scenario": scenario_str,
+        "users": getattr(config, "users", 0),
+        "duration_seconds": getattr(config, "duration_seconds", 0),
+        "start_datetime": start_dt.strftime("%Y-%m-%dT%H:%M:%SZ") if start_dt else None,
+        "end_datetime": end_dt.strftime("%Y-%m-%dT%H:%M:%SZ") if end_dt else None,
+        "total_requests": agg.total_requests,
+        "successful_requests": agg.successful_requests,
+        "failed_requests": agg.failed_requests,
+        "tps": round(agg.tps, 4),
+        "avg_response_time_ms": round(agg.avg_response_time_ms, 4),
+        "p50_ms": round(agg.p50_ms, 4),
+        "p95_ms": round(agg.p95_ms, 4),
+        "p99_ms": round(agg.p99_ms, 4),
+        "error_rate_pct": round(agg.error_rate_pct, 4),
+        "success_rate_pct": round(agg.success_rate_pct, 4) if agg.total_requests else 0.0,
+        "sla_violations": violations,
+        "interrupted": collector.interrupted,
+        "passed": bool(agg.total_requests)
+        and not violations
+        and not agg.failed_requests
+        and not collector.interrupted,
+        "elapsed_seconds": round(agg.total_duration_ms / 1000, 4),
+        "retained_samples": len(collector.results),
+        "min_ms": round(low, 2),
+        "max_ms": round(high, 2),
+        "std_ms": round(std, 2),
+        "apdex": round(agg.apdex_score, 4),
+        "timeouts": collector.timeout_count,
+        "methods": collector.method_counts(),
+        "status_codes": agg.status_code_counts,
+        "top_errors": errors,
+        "endpoints": endpoints,
+        "sla": {
+            "p95_ms": config.sla_p95_ms,
+            "p99_ms": config.sla_p99_ms,
+            "error_rate_pct": config.sla_error_rate_pct,
+        },
+    }
+    summary["stages"] = config.stages
+    summary["rps"] = config.rps
+    if config.scenario.value == "recovery":
+        points = collector.time_series_1s()
+        early = [
+            p.p95_ms
+            for p in points
+            if p.timestamp_ms / 1000 - collector.start_time < config.duration_seconds * 0.25
+        ]
+        end = config.duration_seconds * 0.65
+        baseline = max(early, default=0)
+        summary["recovery_ms"] = next(
+            (
+                round(1000 * (p.timestamp_ms / 1000 - collector.start_time - end))
+                for p in points
+                if early
+                and p.timestamp_ms / 1000 - collector.start_time >= end
+                and p.error_rate_pct == 0
+                and p.p95_ms <= 1.1 * baseline
+            ),
+            None,
         )
-    elif config.sla_p95_ms is not None and agg.p95_ms > config.sla_p95_ms:
-        assessments.append(
-            f"P95 latency ({agg.p95_ms:.1f} ms) exceeds SLA ({config.sla_p95_ms} ms)."
-        )
-    if agg.error_rate_pct > 0:
-        assessments.append(
-            f"Failed requests: {agg.failed_requests} ({agg.error_rate_pct:.2f}%). Review error messages and endpoints."
-        )
-    if agg.tps > 0:
-        assessments.append(
-            f"Throughput: {agg.tps:.1f} TPS over {agg.total_requests} total requests."
-        )
-    return assessments
+    return enrich(summary)
+
+
+def _histogram(times: list[float]) -> list[dict[str, Any]]:
+    if not times:
+        return []
+    low, high = min(times), max(times)
+    step = max(0.01, (high - low) / 20)
+    counts = [0] * (min(19, int((high - low) / step)) + 1)
+    for t in times:
+        counts[min(len(counts) - 1, int((t - low) / step))] += 1
+    return [{"ms": round(low + step * i, 2), "count": count} for i, count in enumerate(counts)]
 
 
 def generate_report(
@@ -148,307 +248,69 @@ def generate_report(
     end_dt: datetime | None = None,
     scenario_label: str | None = None,
 ) -> None:
-    """Generate a single self-contained HTML report with ECharts.
-    Use scenario_label to override the scenario name in the report (e.g. for stress test)."""
-    # Single aggregation call with response times for histogram
+    """Write load dashboard and retained samples without embedding raw request data."""
     agg = collector.full_aggregate(include_response_times=True)
-    time_series = collector.time_series_1s()
-    by_endpoint = collector.endpoint_aggregates()
-    # Use pre-computed aggregate for SLA check (no re-computation)
-    violations = _compute_violations(agg, config)
-
-    # Time-series data for TPS, latency, error charts (relative time: 0s, 1s, 2s...)
-    tps_labels = [f"{i}s" for i in range(len(time_series))]
-    tps_values = [p.tps for p in time_series]
-    avg_rt_values = [round(p.avg_ms, 2) for p in time_series]
-    p95_rt_values = [round(p.p95_ms, 2) for p in time_series]
-    error_rate_values = [round(p.error_rate_pct, 2) for p in time_series]
-
-    # Response time distribution buckets (histogram)
-    times = agg.response_times_ms or []
-    if times:
-        step = max(1, (max(times) - min(times)) / 20) if len(set(times)) > 1 else 1
-        buckets: dict[float, int] = {}
-        for t in times:
-            b = round(t / step) * step
-            buckets[b] = buckets.get(b, 0) + 1
-        dist_labels = [str(round(k)) for k in sorted(buckets.keys())]
-        dist_values = [buckets[k] for k in sorted(buckets.keys())]
-    else:
-        dist_labels = []
-        dist_values = []
-
-    # Status code distribution (for pie chart) - use pre-computed from aggregation
-    status_code_counts = agg.status_code_counts
-    status_pie_data = [
-        {"name": f"{k}", "value": v}
-        for k, v in sorted(status_code_counts.items(), key=lambda x: -x[1])
-    ]
-
-    # Success / Failed for donut
-    success_count = agg.successful_requests
-    failed_count = agg.failed_requests
-    # Success / Failed for donut
-    success_count = agg.successful_requests
-    failed_count = agg.failed_requests
-    success_fail_donut = (
-        [{"name": "Success", "value": success_count}, {"name": "Failed", "value": failed_count}]
-        if (success_count or failed_count)
-        else []
+    summary = _load_summary(
+        collector, agg, config, collection_name, start_dt, end_dt, scenario_label
     )
-
-    # Top Errors for bar chart
-    top_errors = agg.top_errors or {}
-    top_error_labels = [k[:60] + "..." if len(k) > 60 else k for k in top_errors.keys()]
-    top_error_values = list(top_errors.values())
-
-    # Percentiles for comparison bar chart (P50, P95, P99)
-    percentile_names = ["P50", "P95", "P99"]
-    percentile_values = [round(agg.p50_ms, 2), round(agg.p95_ms, 2), round(agg.p99_ms, 2)]
-
-    min_rt, max_rt, std_rt = collector.response_time_summary()
-    min_rt_ms = round(min_rt, 2)
-    max_rt_ms = round(max_rt, 2)
-    std_rt_ms = round(std_rt, 2)
-
-    # SLA summary for report (report-time only)
-    sla_summary: list[dict[str, Any]] = []
-    if config.sla_p95_ms is not None:
-        sla_summary.append(
-            {
-                "name": "P95 Latency",
-                "target_ms": config.sla_p95_ms,
-                "actual_ms": round(agg.p95_ms, 2),
-                "met": agg.p95_ms <= config.sla_p95_ms,
-            }
-        )
-    if config.sla_p99_ms is not None:
-        sla_summary.append(
-            {
-                "name": "P99 Latency",
-                "target_ms": config.sla_p99_ms,
-                "actual_ms": round(agg.p99_ms, 2),
-                "met": agg.p99_ms <= config.sla_p99_ms,
-            }
-        )
-    if config.sla_error_rate_pct is not None:
-        sla_summary.append(
-            {
-                "name": "Error Rate",
-                "target_pct": config.sla_error_rate_pct,
-                "actual_pct": round(agg.error_rate_pct, 2),
-                "met": agg.error_rate_pct <= config.sla_error_rate_pct,
-            }
-        )
-
-    # Test configuration summary (for report card)
-    test_config_summary = {
-        "users": config.users,
-        "duration_seconds": config.duration_seconds,
-        "ramp_up_seconds": config.ramp_up_seconds,
-        "scenario": config.scenario.value,
-        "think_time_ms": config.think_time_ms,
-        "sla_p95_ms": config.sla_p95_ms,
-        "sla_p99_ms": config.sla_p99_ms,
-        "sla_error_rate_pct": config.sla_error_rate_pct,
-    }
-
-    # Trend comment: first half vs second half TPS (report-time only; time_series already computed)
-    trend_comment: str | None = None
-    if len(time_series) >= 4:
-        mid = len(time_series) // 2
-        tps_first = sum(p.tps for p in time_series[:mid]) / mid if mid else 0
-        tps_second = (
-            sum(p.tps for p in time_series[mid:]) / (len(time_series) - mid)
-            if (len(time_series) - mid)
-            else 0
-        )
-        if tps_second > tps_first * 1.1:
-            trend_comment = f"TPS increased in second half (avg {tps_second:.1f} vs {tps_first:.1f} in first half); load may still be ramping."
-        elif tps_second < tps_first * 0.9:
-            trend_comment = f"TPS decreased in second half (avg {tps_second:.1f} vs {tps_first:.1f} in first half); possible degradation or throttling."
-
-    # Short test interpretation (verdict + summary)
-    if agg.total_requests == 0:
-        test_verdict = "No data"
-        test_summary = "No requests were recorded."
-    else:
-        if violations:
-            test_verdict = "SLA violations detected"
-            test_summary = f"Success rate {agg.success_rate_pct:.1f}%, P95 {agg.p95_ms:.1f} ms. {len(violations)} SLA violation(s)."
-        elif agg.success_rate_pct >= 99 and agg.error_rate_pct < 1:
-            test_verdict = "Excellent"
-            test_summary = f"Success rate {agg.success_rate_pct:.1f}%, P95 {agg.p95_ms:.1f} ms. Test passed with high stability."
-        elif agg.success_rate_pct >= 95:
-            test_verdict = "Good"
-            test_summary = f"Success rate {agg.success_rate_pct:.1f}%, P95 {agg.p95_ms:.1f} ms. Minor errors ({agg.error_rate_pct:.1f}%)."
-        elif agg.success_rate_pct >= 80:
-            test_verdict = "Acceptable"
-            test_summary = f"Success rate {agg.success_rate_pct:.1f}%, P95 {agg.p95_ms:.1f} ms. Review error rate ({agg.error_rate_pct:.1f}%)."
-        else:
-            test_verdict = "Needs attention"
-            test_summary = f"Success rate {agg.success_rate_pct:.1f}%, error rate {agg.error_rate_pct:.1f}%. Investigate failures."
-    test_verdict_class = (
-        "danger"
-        if violations or agg.success_rate_pct < 80
-        else ("warning" if agg.success_rate_pct < 95 else "success")
-    )
-
-    # Executive summary narrative (high-level, non-technical for CISO/management)
-    if agg.total_requests == 0:
-        executive_summary = (
-            "No load test data was recorded. Verify target availability and test configuration."
-        )
-    elif violations:
-        executive_summary = (
-            f"This load test ran with {config.users} virtual users for {config.duration_seconds:.0f} seconds "
-            f"({config.scenario.value} scenario). The system processed {agg.total_requests:,} requests at "
-            f"{agg.tps:.1f} TPS with {agg.success_rate_pct:.1f}% success rate. "
-            f"SLA thresholds were exceeded in {len(violations)} area(s); review the SLA Violations section "
-            "and consider capacity or optimization actions."
-        )
-    elif agg.success_rate_pct >= 99:
-        executive_summary = (
-            f"This load test ran with {config.users} virtual users for {config.duration_seconds:.0f} seconds "
-            f"({config.scenario.value} scenario). The system demonstrated strong stability: {agg.total_requests:,} requests "
-            f"at {agg.tps:.1f} TPS with {agg.success_rate_pct:.1f}% success rate and P95 latency {agg.p95_ms:.1f} ms. "
-            "No SLA violations were observed. Results are suitable for baseline and capacity planning."
-        )
-    else:
-        executive_summary = (
-            f"This load test ran with {config.users} virtual users for {config.duration_seconds:.0f} seconds "
-            f"({config.scenario.value} scenario). The system processed {agg.total_requests:,} requests at "
-            f"{agg.tps:.1f} TPS with {agg.success_rate_pct:.1f}% success rate and P95 latency {agg.p95_ms:.1f} ms. "
-            "Review the metrics and error rate sections for any follow-up actions."
-        )
-
-    # Endpoint table data (mask URLs in endpoint key for display)
-    endpoint_rows = []
-    for key, ep_agg in sorted(by_endpoint.items(), key=lambda x: -x[1].total_requests):
-        # key is "METHOD URL"; mask URL part
-        parts = key.split(" ", 1)
-        display_key = f"{parts[0]} {mask_url(parts[1])}" if len(parts) == 2 else key
-        endpoint_rows.append(
-            {
-                "endpoint": display_key,
-                "total": ep_agg.total_requests,
-                "success": ep_agg.successful_requests,
-                "failed": ep_agg.failed_requests,
-                "tps": round(ep_agg.tps, 2),
-                "avg_ms": round(ep_agg.avg_response_time_ms, 2),
-                "p95_ms": round(ep_agg.p95_ms, 2),
-                "p99_ms": round(ep_agg.p99_ms, 2),
-                "error_pct": round(ep_agg.error_rate_pct, 2),
-            }
-        )
-
-    # Method distribution (GET, POST, etc.) and status distribution (200, 404, ...)
-    method_counts = collector.method_counts()
-    method_distribution = [
-        {"method": m, "count": c} for m, c in sorted(method_counts.items(), key=lambda x: -x[1])
-    ]
-    status_distribution = [
-        {"status": k, "count": v}
-        for k, v in sorted(status_code_counts.items(), key=lambda x: -x[1])
-    ]
-
-    # Test result assessments and comments
-    test_assessments = _build_test_assessments(agg, config, violations)
-
-    # Write retained raw request samples to a separate JSON file.
-    out_path = Path(output_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    raw_json_path = out_path.parent / (out_path.stem + RAW_DATA_JSON_SUFFIX)
-    raw_payload = [
+    timeline = [
         {
-            "request_name": r.request_name,
-            "folder_path": r.folder_path,
-            "method": r.method,
-            "url": mask_url(r.url, 120),
-            "status_code": r.status_code,
-            "response_time_ms": round(r.response_time_ms, 2),
-            "success": r.success,
-            "error": mask_error_message(r.error, 200),
+            "x": round(p.timestamp_ms / 1000 - collector.start_time),
+            "tps": p.tps,
+            "avg": round(p.avg_ms, 2),
+            "p95": round(p.p95_ms, 2),
+            "errors": round(p.error_rate_pct, 4),
         }
-        for r in collector.results
+        for p in collector.time_series_1s()
     ]
-    raw_json_path.write_bytes(orjson.dumps(raw_payload, option=orjson.OPT_INDENT_2))
-    raw_data_json_filename = raw_json_path.name
-
-    method_distribution_json = _serialize(method_distribution)
-    status_distribution_json = _serialize(status_distribution)
-
-    env = Environment(
-        loader=PackageLoader("deli", "templates"),
-        autoescape=select_autoescape(["html", "xml"]),
-    )
-    scenario_display = scenario_label if scenario_label is not None else config.scenario.value
-    template = env.get_template("report.html")
-    html = template.render(
-        collection_name=collection_name,
-        scenario=scenario_display,
-        users=config.users,
-        duration_seconds=config.duration_seconds,
-        ramp_up_seconds=config.ramp_up_seconds,
-        total_requests=agg.total_requests,
-        successful_requests=agg.successful_requests,
-        failed_requests=agg.failed_requests,
-        tps=round(agg.tps, 2),
-        avg_response_time_ms=round(agg.avg_response_time_ms, 2),
-        p50_ms=round(agg.p50_ms, 2),
-        p95_ms=round(agg.p95_ms, 2),
-        p99_ms=round(agg.p99_ms, 2),
-        error_rate_pct=round(agg.error_rate_pct, 2),
-        success_rate_pct=round(agg.success_rate_pct, 2),
-        sla_violations=violations,
-        tps_labels=_serialize(tps_labels),
-        tps_values=_serialize(tps_values),
-        avg_rt_values=_serialize(avg_rt_values),
-        p95_rt_values=_serialize(p95_rt_values),
-        error_rate_values=_serialize(error_rate_values),
-        executive_summary=executive_summary,
-        dist_labels=_serialize(dist_labels),
-        dist_values=_serialize(dist_values),
-        status_pie_data=_serialize(status_pie_data),
-        success_fail_donut=_serialize(success_fail_donut),
-        success_rate_pct_value=round(agg.success_rate_pct, 1),
-        apdex_score=round(agg.apdex_score, 2),
-        top_error_labels=_serialize(top_error_labels),
-        top_error_values=_serialize(top_error_values),
-        percentile_names=_serialize(percentile_names),
-        percentile_values=_serialize(percentile_values),
-        test_verdict=test_verdict,
-        test_summary=test_summary,
-        test_verdict_class=test_verdict_class,
-        endpoint_rows=endpoint_rows,
-        method_distribution_json=method_distribution_json,
-        status_distribution_json=status_distribution_json,
-        test_assessments=test_assessments,
-        raw_data_json_filename=raw_data_json_filename,
-        raw_total=len(collector.results),
-        min_rt_ms=min_rt_ms,
-        max_rt_ms=max_rt_ms,
-        std_rt_ms=std_rt_ms,
-        sla_summary=sla_summary,
-        test_config_summary=test_config_summary,
-        trend_comment=trend_comment,
-        developer_info={
-            "deli_version": deli_version,
-            "report_generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-            "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+    # Include idle seconds for ordinary runs. Keep sparse, very long sessions bounded.
+    if timeline:
+        start = timeline[0]["x"] if collector.overflow_count else 0
+        span = timeline[-1]["x"] - start + 1
+        if len(timeline) < span <= 100_000:
+            points = {point["x"]: point for point in timeline}
+            timeline = [
+                points.get(i) or {"x": i, "tps": 0, "avg": None, "p95": None, "errors": None}
+                for i in range(start, timeline[-1]["x"] + 1)
+            ]
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    raw = out.with_name(out.stem + RAW_DATA_JSON_SUFFIX)
+    # Stream the array to avoid a second in-memory copy of all samples.
+    with raw.open("wb") as stream:
+        stream.write(b"[")
+        for i, r in enumerate(collector.results):
+            if i:
+                stream.write(b",")
+            stream.write(
+                orjson.dumps(
+                    {
+                        "request_name": r.request_name,
+                        "folder_path": r.folder_path,
+                        "method": r.method,
+                        "url": mask_url(r.url),
+                        "status_code": r.status_code,
+                        "response_time_ms": round(r.response_time_ms, 2),
+                        "elapsed_ms": round((r.timestamp - collector.start_time) * 1000, 2),
+                        "success": r.success,
+                        "error": mask_error_message(r.error),
+                    }
+                )
+            )
+        stream.write(b"]")
+    render_report(
+        out,
+        summary,
+        config,
+        timeline,
+        histogram=_histogram(agg.response_times_ms),
+        raw_file="./" + quote(raw.name),
+        checks={
+            key: getattr(agg, key) <= limit
+            for key, limit in summary["sla"].items()
+            if limit is not None
         },
-        footer_developer={
-            "author_name": deli_author,
-            "author_email": deli_email,
-            "linkedin_url": FOOTER_LINKEDIN_URL,
-            "github_repo_url": FOOTER_GITHUB_REPO_URL,
-        },
-        echarts_script=_get_echarts_script(),
-        start_datetime_str=start_dt.strftime("%Y-%m-%d %H:%M:%S UTC") if start_dt else "",
-        end_datetime_str=end_dt.strftime("%Y-%m-%d %H:%M:%S UTC") if end_dt else "",
     )
-
-    out_path.write_text(html, encoding="utf-8")
 
 
 def generate_junit_report(
@@ -465,8 +327,11 @@ def generate_junit_report(
     from xml.dom import minidom
 
     agg = collector.full_aggregate()
-    violations = collector.sla_violations(config)
-    failure_messages = list(violations)
+    failure_messages = sla_violations(agg, config)
+    if collector.interrupted:
+        failure_messages.append("Load test interrupted")
+    if not agg.total_requests:
+        failure_messages.append("No requests recorded")
     if agg.failed_requests > 0:
         failure_messages.append(
             f"{agg.failed_requests}/{agg.total_requests} request(s) failed "
@@ -525,33 +390,15 @@ def generate_json_report(
     scenario_label: str | None = None,
 ) -> None:
     """Write machine-readable JSON report with aggregate metrics and SLA violations."""
-    agg = collector.full_aggregate()
-    violations = collector.sla_violations(config)
-    scenario_display = scenario_label if scenario_label else getattr(config, "scenario", None)
-    scenario_str = (
-        scenario_display.value if hasattr(scenario_display, "value") else str(scenario_display)
+    payload = _load_summary(
+        collector,
+        collector.full_aggregate(),
+        config,
+        collection_name,
+        start_dt,
+        end_dt,
+        scenario_label,
     )
-
-    payload: dict[str, Any] = {
-        "collection_name": collection_name,
-        "scenario": scenario_str,
-        "users": getattr(config, "users", 0),
-        "duration_seconds": getattr(config, "duration_seconds", 0),
-        "start_datetime": start_dt.strftime("%Y-%m-%dT%H:%M:%SZ") if start_dt else None,
-        "end_datetime": end_dt.strftime("%Y-%m-%dT%H:%M:%SZ") if end_dt else None,
-        "total_requests": agg.total_requests,
-        "successful_requests": agg.successful_requests,
-        "failed_requests": agg.failed_requests,
-        "tps": round(agg.tps, 4),
-        "avg_response_time_ms": round(agg.avg_response_time_ms, 4),
-        "p50_ms": round(agg.p50_ms, 4),
-        "p95_ms": round(agg.p95_ms, 4),
-        "p99_ms": round(agg.p99_ms, 4),
-        "error_rate_pct": round(agg.error_rate_pct, 4),
-        "success_rate_pct": round(agg.success_rate_pct, 4),
-        "sla_violations": violations,
-        "passed": len(violations) == 0 and agg.failed_requests == 0,
-    }
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(orjson.dumps(payload, option=orjson.OPT_INDENT_2))

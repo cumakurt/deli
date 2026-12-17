@@ -42,6 +42,10 @@ def load_jmx(
     if env_override:
         env.update(env_override)
 
+    from .http_options import data_columns
+
+    for column in data_columns():
+        env.pop(column, None)
     requests: list[ParsedRequest] = []
     for sampler, sampler_tree in _iter_hash_tree_elements(root, HTTP_SAMPLER_TAG):
         req = _parse_http_sampler(sampler, sampler_tree, root, env)
@@ -128,12 +132,14 @@ def _parse_http_sampler(
     if sampler_tree is not None:
         headers.update(_collect_header_managers(sampler_tree))
 
-    method = _resolve_vars(
-        _string_prop(sampler, "HTTPSampler.method")
-        or defaults.get("method")
-        or "GET",
-        env,
-    ).strip().upper()
+    method = (
+        _resolve_vars(
+            _string_prop(sampler, "HTTPSampler.method") or defaults.get("method") or "GET",
+            env,
+        )
+        .strip()
+        .upper()
+    )
     url = _build_sampler_url(sampler, defaults, env)
     if not url:
         return None
@@ -152,9 +158,7 @@ def _parse_http_sampler(
             _set_header_default(headers, "Content-Type", "application/x-www-form-urlencoded")
 
     resolved_headers = {
-        key: _resolve_vars(value, env)
-        for key, value in headers.items()
-        if key.strip()
+        key: _resolve_vars(value, env) for key, value in headers.items() if key.strip()
     }
 
     return ParsedRequest(
@@ -270,10 +274,13 @@ def _build_sampler_url(
     if raw_path.startswith(("http://", "https://")):
         return raw_path
 
-    protocol = _resolve_vars(
-        _string_prop(sampler, "HTTPSampler.protocol") or defaults.get("protocol", "http"),
-        env,
-    ).strip() or "http"
+    protocol = (
+        _resolve_vars(
+            _string_prop(sampler, "HTTPSampler.protocol") or defaults.get("protocol", "http"),
+            env,
+        ).strip()
+        or "http"
+    )
     domain = _resolve_vars(
         _string_prop(sampler, "HTTPSampler.domain") or defaults.get("domain", ""),
         env,
@@ -322,8 +329,7 @@ def unresolved_variables_in_requests(requests: list[ParsedRequest]) -> dict[str,
         for value in values:
             names.update(match.group(1).strip() for match in JMETER_VAR_PATTERN.finditer(value))
             names.update(
-                match.group(1).strip()
-                for match in JMETER_VAR_PATTERN.finditer(unquote_plus(value))
+                match.group(1).strip() for match in JMETER_VAR_PATTERN.finditer(unquote_plus(value))
             )
         if names:
             unresolved[req.name] = sorted(names)

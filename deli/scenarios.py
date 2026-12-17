@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import time
 
-from .engine import create_client, run_worker
+from .config import parse_stages
+from .engine import Pacer, create_client, pacing, run_worker
 from .models import ParsedRequest, RequestResult, RunConfig
 
 # Ramp loop interval (seconds). Lower = finer ramp, less delay; 0.02 keeps CPU low.
@@ -41,6 +42,22 @@ def _compute_active_users_for_scenario(
         return 0
 
     scenario = config.scenario.value
+
+    if scenario == "custom":
+        for duration, users in parse_stages(config.stages):
+            if elapsed_seconds < duration:
+                return users
+            elapsed_seconds -= duration
+        return 0
+    if scenario == "step":
+        return min(
+            config.users, config.step_users * (1 + int(elapsed_seconds / config.step_seconds))
+        )
+    if scenario == "wave":
+        phase = (elapsed_seconds / config.step_seconds) % 2
+        return 1 + round((config.users - 1) * (1 - abs(1 - phase)))
+    if scenario == "recovery":
+        return config.users if 0.25 <= elapsed_seconds / config.duration_seconds < 0.65 else 1
 
     if scenario == "constant":
         return config.users if elapsed_seconds >= 0 else 0
@@ -87,6 +104,22 @@ async def run_scenario(
     requests: list[ParsedRequest],
     result_queue: asyncio.Queue[RequestResult | None],
     http2: bool = True,
+    shutdown: asyncio.Event | None = None,
+) -> tuple[float, float]:
+    """Isolate the request pacer for this scenario and its worker tasks."""
+    token = pacing.set(Pacer(config.rps) if config.rps else None)
+    try:
+        return await _run_scenario(config, requests, result_queue, http2, shutdown)
+    finally:
+        pacing.reset(token)
+
+
+async def _run_scenario(
+    config: RunConfig,
+    requests: list[ParsedRequest],
+    result_queue: asyncio.Queue[RequestResult | None],
+    http2: bool = True,
+    shutdown: asyncio.Event | None = None,
 ) -> tuple[float, float]:
     """
     Run the configured scenario; feed results into result_queue.
@@ -96,6 +129,18 @@ async def run_scenario(
         return time.perf_counter(), time.perf_counter()
 
     stop_event = asyncio.Event()
+
+    async def wait_for_shutdown() -> None:
+        if shutdown is not None:
+            await shutdown.wait()
+            stop_event.set()
+
+    async def hold() -> None:
+        try:
+            await asyncio.wait_for(stop_event.wait(), config.duration_seconds)
+        except TimeoutError:
+            pass
+
     start_time = time.perf_counter()
     peak_users = (
         config.users + config.spike_users if config.scenario.value == "spike" else config.users
@@ -105,12 +150,16 @@ async def run_scenario(
     )
     semaphore = asyncio.Semaphore(max_in_flight)
 
-    async with await create_client(http2=http2, timeout=DEFAULT_HTTP_TIMEOUT) as client:
+    async with (
+        await create_client(http2=http2, timeout=DEFAULT_HTTP_TIMEOUT) as client,
+        asyncio.TaskGroup() as tasks,
+    ):
+        watcher = tasks.create_task(wait_for_shutdown())
         workers: list[asyncio.Task] = []
 
-        if config.scenario.value == "constant":
+        if config.scenario.value in ("constant", "rps", "soak"):
             for _ in range(config.users):
-                t = asyncio.create_task(
+                t = tasks.create_task(
                     run_worker(
                         client,
                         requests,
@@ -128,7 +177,7 @@ async def run_scenario(
                     stop_event.set()
                     await asyncio.gather(*pending)
             else:
-                await asyncio.sleep(config.duration_seconds)
+                await hold()
             stop_event.set()
             if workers:
                 await asyncio.gather(*workers)
@@ -138,10 +187,13 @@ async def run_scenario(
             interval = config.ramp_up_seconds / max(config.users, 1)
             next_start = 0.0
             started = 0
-            while time.perf_counter() - start_time < config.duration_seconds:
+            while (
+                not stop_event.is_set()
+                and time.perf_counter() - start_time < config.duration_seconds
+            ):
                 now = time.perf_counter() - start_time
                 while started < config.users and now >= next_start:
-                    t = asyncio.create_task(
+                    t = tasks.create_task(
                         run_worker(
                             client,
                             requests,
@@ -178,10 +230,13 @@ async def run_scenario(
             spike_started = 0
             spike_stop_event = asyncio.Event()
             spike_stop_requested = False
-            while time.perf_counter() - start_time < config.duration_seconds:
+            while (
+                not stop_event.is_set()
+                and time.perf_counter() - start_time < config.duration_seconds
+            ):
                 now = time.perf_counter() - start_time
                 while started < config.users and now >= next_start:
-                    t = asyncio.create_task(
+                    t = tasks.create_task(
                         run_worker(
                             client,
                             requests,
@@ -197,7 +252,7 @@ async def run_scenario(
                     next_start += interval
                 if now >= spike_start and spike_started < config.spike_users:
                     for _ in range(config.spike_users - spike_started):
-                        t = asyncio.create_task(
+                        t = tasks.create_task(
                             run_worker(
                                 client,
                                 requests,
@@ -227,8 +282,36 @@ async def run_scenario(
                 await asyncio.gather(*workers)
 
         else:
-            await asyncio.sleep(config.duration_seconds)
+            # Each removed worker drains its in-flight request before being retired.
+            active = []
+            start_time = time.perf_counter()
+            while not stop_event.is_set():
+                elapsed = time.perf_counter() - start_time
+                if elapsed >= config.duration_seconds:
+                    break
+                target = expected_active_users(config, elapsed)
+                while len(active) > target:
+                    active.pop().set()
+                while len(active) < target:
+                    stop = asyncio.Event()
+                    active.append(stop)
+                    tasks.create_task(
+                        run_worker(
+                            client,
+                            requests,
+                            config.think_time_ms,
+                            result_queue,
+                            stop,
+                            0,
+                            semaphore=semaphore,
+                        )
+                    )
+                await asyncio.sleep(min(RAMP_POLL_SEC, config.duration_seconds - elapsed))
+            for stop in active:
+                stop.set()
             stop_event.set()
+
+        watcher.cancel()
 
     end_time = time.perf_counter()
     return start_time, end_time

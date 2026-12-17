@@ -47,7 +47,7 @@ where = ["."]
 include = ["deli*"]
 
 [tool.setuptools.package-data]
-deli = ["templates/*.html", "templates/vendor/*.js"]
+deli = ["templates/*.html", "templates/*.svg", "templates/*.css", "templates/*.js", "templates/vendor/*.js"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

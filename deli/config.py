@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import fields
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
@@ -14,8 +16,43 @@ from .models import LoadScenario, RunConfig
 logger = get_logger("config")
 
 
+def parse_stages(value: str) -> list[tuple[float, int]]:
+    try:
+        stages = []
+        for part in value.split(","):
+            duration, count = part.split(":")
+            seconds, users = float(duration), int(count)
+            if not isfinite(seconds) or seconds <= 0 or users < 0:
+                raise ValueError
+            stages.append((seconds, users))
+        if not any(users for _, users in stages) or not isfinite(sum(s for s, _ in stages)):
+            raise ValueError
+        return stages
+    except (ValueError, AttributeError):
+        raise DeliConfigError("Use stages in seconds:users format, e.g. 5:1,10:3,5:1") from None
+
+
 def _validate_run_config(c: RunConfig) -> None:
     """Validate RunConfig bounds. Raises DeliConfigError if invalid."""
+    for field in fields(c):
+        value = getattr(c, field.name)
+        if isinstance(value, float) and not isfinite(value):
+            raise DeliConfigError(f"{field.name} must be finite")
+    if c.scenario == LoadScenario.CUSTOM:
+        stages = parse_stages(c.stages)
+        c.users = max(n for _, n in stages)
+        c.duration_seconds = sum(d for d, _ in stages)
+    if c.step_seconds <= 0 or c.step_users < 1:
+        raise DeliConfigError("Step length and increment must be positive")
+    if c.rps < 0 or c.scenario == LoadScenario.RPS and c.rps <= 0:
+        raise DeliConfigError("Set a positive --rps for the rps scenario")
+    if c.iterations and c.scenario in (
+        LoadScenario.STEP,
+        LoadScenario.WAVE,
+        LoadScenario.RECOVERY,
+        LoadScenario.CUSTOM,
+    ):
+        raise DeliConfigError("Variable stages require duration mode (iterations=0)")
     if c.users < 1:
         raise DeliConfigError("users must be >= 1")
     if c.duration_seconds <= 0:
@@ -81,7 +118,7 @@ def load_config(path: str | Path) -> RunConfig:
             context={"path": str(path), "actual_type": type(raw).__name__},
         )
 
-    scenario_str = (raw.get("scenario") or "constant").strip().lower()
+    scenario_str = str(raw.get("scenario") or "constant").strip().lower()
     try:
         scenario = LoadScenario(scenario_str)
     except ValueError:
@@ -99,13 +136,17 @@ def load_config(path: str | Path) -> RunConfig:
             iterations=int(raw.get("iterations", 0)),
             think_time_ms=float(raw.get("think_time_ms", 0)),
             scenario=scenario,
+            rps=float(raw.get("rps", 0)),
+            stages=str(raw.get("stages", "")),
+            step_seconds=float(raw.get("step_seconds", 10)),
+            step_users=int(raw.get("step_users", 1)),
             spike_users=int(raw.get("spike_users", 0)),
             spike_duration_seconds=float(raw.get("spike_duration_seconds", 0)),
             sla_p95_ms=_optional_float(raw, "sla_p95_ms"),
             sla_p99_ms=_optional_float(raw, "sla_p99_ms"),
             sla_error_rate_pct=_optional_float(raw, "sla_error_rate_pct"),
         )
-    except (TypeError, ValueError) as e:
+    except (TypeError, ValueError, OverflowError) as e:
         raise DeliConfigError(
             f"Invalid config value: {e}", context={"path": str(path)}, original_error=e
         ) from e

@@ -1,0 +1,16 @@
+deli-performance:
+  stage: test
+  image: python:3.12
+  when: manual
+  script:
+    - python -m pip install .
+    # Start your test service on localhost:8080 before running the project.
+    - deli workspace save health examples/ci/project.json
+    - deli workspace run health
+  artifacts:
+    when: always
+    paths:
+      - reports/webgui/*/report.html
+      - reports/webgui/*/report.json
+    reports:
+      junit: reports/webgui/*/report.xml

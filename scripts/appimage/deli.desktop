@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=deli
+Comment=Run HTTP performance tests and view reports
+Comment[tr]=HTTP performans testlerini çalıştır ve raporları görüntüle
+Icon=deli
+Exec=deli --webgui
+Terminal=true
+Categories=Development;

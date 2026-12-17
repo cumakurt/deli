@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import fields
+from math import isfinite
 from pathlib import Path
 
 import yaml
@@ -15,6 +17,10 @@ logger = get_logger("stress_config")
 
 def _validate_stress_config(c: StressConfig) -> None:
     """Validate StressConfig bounds. Raises DeliConfigError if invalid."""
+    for field in fields(c):
+        value = getattr(c, field.name)
+        if isinstance(value, float) and not isfinite(value):
+            raise DeliConfigError(f"{field.name} must be finite")
     if c.sla_p95_ms <= 0 or c.sla_p99_ms <= 0:
         raise DeliConfigError("sla_p95_ms and sla_p99_ms must be > 0")
     if not 0 <= c.sla_error_rate_pct <= 100:
@@ -60,7 +66,7 @@ def load_stress_config(path: str | Path) -> StressConfig:
     if not isinstance(raw, dict):
         raise DeliConfigError("Stress config must be a YAML object")
 
-    scenario_str = (raw.get("scenario") or "linear_overload").strip().lower()
+    scenario_str = str(raw.get("scenario") or "linear_overload").strip().lower()
     try:
         scenario = StressScenario(scenario_str)
     except ValueError:
@@ -87,7 +93,7 @@ def load_stress_config(path: str | Path) -> StressConfig:
             soak_users=int(raw.get("soak_users", 0)),
             soak_duration_seconds=float(raw.get("soak_duration_seconds", 60)),
         )
-    except (TypeError, ValueError) as e:
+    except (TypeError, ValueError, OverflowError) as e:
         raise DeliConfigError(f"Invalid stress config value: {e}") from e
 
     _validate_stress_config(config)

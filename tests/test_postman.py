@@ -351,7 +351,10 @@ def test_runtime_assignment_updates_rendered_request(tmp_path: Path) -> None:
 
     assert headers["Authorization"] == "Bearer fresh-token"
     assert produced_runtime_variables(requests) == {"access_token"}
-    assert unresolved_variables_in_requests(
-        requests,
-        ignore_variables=produced_runtime_variables(requests),
-    ) == {}
+    assert (
+        unresolved_variables_in_requests(
+            requests,
+            ignore_variables=produced_runtime_variables(requests),
+        )
+        == {}
+    )

@@ -41,6 +41,7 @@ except ImportError:  # pragma: no cover - exercised when optional dependency is 
         def percentile(self, p: float) -> float:
             return _percentile(sorted(self._values), p)
 
+
 from .logging_config import get_logger
 from .models import AggregateMetrics, RequestResult, RunConfig
 
@@ -137,7 +138,9 @@ def _percentile(sorted_times: list[float], p: float) -> float:
 
 def _is_timeout_failure(result: RequestResult) -> bool:
     return (not result.success) and (
-        result.status_code is None or "timeout" in (result.error or "").lower()
+        (result.status_code is None and not result.error)
+        or "timeout" in (result.error or "").lower()
+        or "timed out" in (result.error or "").lower()
     )
 
 
@@ -227,6 +230,7 @@ class MetricsCollector:
         "_max_results",
         "_start_time",
         "_end_time",
+        "interrupted",
         "_agg_cache",
         "_agg_cache_time",
         "_digest",
@@ -250,11 +254,14 @@ class MetricsCollector:
         "_tolerating_count",  # For Apdex
     )
 
-    def __init__(self, max_results: int = DEFAULT_MAX_RESULTS) -> None:
+    def __init__(
+        self, max_results: int = DEFAULT_MAX_RESULTS, *, start_time: float | None = None
+    ) -> None:
         self._results: deque[RequestResult] = deque(maxlen=max_results)
         self._max_results = max_results
-        self._start_time: float | None = None
+        self._start_time: float | None = start_time
         self._end_time: float | None = None
+        self.interrupted = False
         self._agg_cache: AggregateMetrics | None = None
         self._agg_cache_time: float = 0.0
         # Streaming metrics
@@ -327,7 +334,7 @@ class MetricsCollector:
         """Add a single result. Use add_batch for multiple results."""
         if self._start_time is None:
             self._start_time = result.timestamp
-        self._end_time = result.timestamp
+        self._end_time = max(self._end_time or 0.0, result.timestamp)
 
         # Track overflow before append (deque drops oldest automatically)
         current_len = len(self._results)
@@ -367,8 +374,8 @@ class MetricsCollector:
             if result.error:
                 msg = result.error[:200]
                 self._error_counts[msg] += 1
-            elif result.status_code:
-                msg = f"HTTP {result.status_code}"
+            else:
+                msg = f"HTTP {result.status_code}" if result.status_code else "Network error"
                 self._error_counts[msg] += 1
 
         # Apdex tracking (T=500ms)
@@ -386,7 +393,10 @@ class MetricsCollector:
         key = str(result.status_code) if result.status_code is not None else "Error"
         self._status_counts[key] += 1
         self._method_counts[result.method or "?"] += 1
-        endpoint_key = (result.method or "?", result.url or "")
+        endpoint_key = (
+            result.method or "?",
+            (result.url or "").partition("?")[0].partition("#")[0],
+        )
         endpoint = self._endpoint_stats.get(endpoint_key)
         if endpoint is None:
             endpoint = _EndpointStats()
@@ -427,7 +437,7 @@ class MetricsCollector:
         for result in results:
             if self._start_time is None:
                 self._start_time = result.timestamp
-            self._end_time = result.timestamp
+            self._end_time = max(self._end_time or 0.0, result.timestamp)
 
             # Track overflow
             if len(self._results) >= max_results:
@@ -454,14 +464,17 @@ class MetricsCollector:
                 if result.error:
                     msg = result.error[:200]
                     batch_error_counts[msg] += 1
-                elif result.status_code:
-                    msg = f"HTTP {result.status_code}"
+                else:
+                    msg = f"HTTP {result.status_code}" if result.status_code else "Network error"
                     batch_error_counts[msg] += 1
 
             key = str(result.status_code) if result.status_code is not None else "Error"
             status_counts[key] += 1
             method_counts[result.method or "?"] += 1
-            endpoint_key = (result.method or "?", result.url or "")
+            endpoint_key = (
+                result.method or "?",
+                (result.url or "").partition("?")[0].partition("#")[0],
+            )
             endpoint = endpoint_stats.get(endpoint_key)
             if endpoint is None:
                 endpoint = _EndpointStats()
@@ -489,8 +502,9 @@ class MetricsCollector:
             )
             self._overflow_warned = True
 
-    def set_end_time(self, t: float) -> None:
+    def set_end_time(self, t: float, *, interrupted: bool = False) -> None:
         self._end_time = t
+        self.interrupted = interrupted
         self._agg_cache = None
 
     @property
@@ -518,7 +532,7 @@ class MetricsCollector:
 
     @property
     def end_time(self) -> float:
-        return self._end_time or time.perf_counter()
+        return self._end_time if self._end_time is not None else self.start_time
 
     def full_aggregate(self, include_response_times: bool = False) -> AggregateMetrics:
         """Compute full aggregate using streaming metrics (no recomputation).
@@ -527,18 +541,18 @@ class MetricsCollector:
         """
         total = self._success_count + self._failed_count
         if total == 0:
-            dur = (self._end_time or time.perf_counter()) - (self._start_time or 0)
+            dur = self.end_time - self.start_time
             return AggregateMetrics(
                 total_requests=0,
                 successful_requests=0,
                 failed_requests=0,
-                total_duration_ms=max(dur * 1000, 1),
+                total_duration_ms=max(dur * 1000, 0),
                 response_times_ms=[],
                 status_code_counts={},
             )
 
         start_ms = (self._start_time or 0) * 1000
-        end_ms = (self._end_time or self._results[-1].timestamp) * 1000
+        end_ms = self.end_time * 1000
         duration_ms = end_ms - start_ms
         tps = 1000.0 * total / duration_ms if duration_ms > 0 else 0.0
 
@@ -634,7 +648,7 @@ class MetricsCollector:
     def endpoint_aggregates(self) -> dict[str, AggregateMetrics]:
         """Per-endpoint (method + URL key) aggregates over all collected results."""
         start_ms = (self._start_time or 0) * 1000
-        end_ms = (self._end_time or time.perf_counter()) * 1000
+        end_ms = self.end_time * 1000
         duration_ms = max(end_ms - start_ms, 0.0)
 
         result: dict[str, AggregateMetrics] = {}
@@ -645,18 +659,18 @@ class MetricsCollector:
 
     def sla_violations(self, config: RunConfig) -> list[str]:
         """Return list of SLA violation descriptions."""
-        violations: list[str] = []
-        agg = self.full_aggregate(include_response_times=False)
-        if config.sla_p95_ms is not None and agg.p95_ms > config.sla_p95_ms:
-            violations.append(
-                f"P95 response time {agg.p95_ms:.1f}ms exceeds SLA {config.sla_p95_ms}ms"
-            )
-        if config.sla_p99_ms is not None and agg.p99_ms > config.sla_p99_ms:
-            violations.append(
-                f"P99 response time {agg.p99_ms:.1f}ms exceeds SLA {config.sla_p99_ms}ms"
-            )
-        if config.sla_error_rate_pct is not None and agg.error_rate_pct > config.sla_error_rate_pct:
-            violations.append(
-                f"Error rate {agg.error_rate_pct:.2f}% exceeds SLA {config.sla_error_rate_pct}%"
-            )
-        return violations
+        return sla_violations(self.full_aggregate(), config)
+
+
+def sla_violations(agg: AggregateMetrics, config: RunConfig) -> list[str]:
+    """Apply the same limits to live, HTML and CI results."""
+    violations: list[str] = []
+    if config.sla_p95_ms is not None and agg.p95_ms > config.sla_p95_ms:
+        violations.append(f"P95 response time {agg.p95_ms:.1f}ms exceeds SLA {config.sla_p95_ms}ms")
+    if config.sla_p99_ms is not None and agg.p99_ms > config.sla_p99_ms:
+        violations.append(f"P99 response time {agg.p99_ms:.1f}ms exceeds SLA {config.sla_p99_ms}ms")
+    if config.sla_error_rate_pct is not None and agg.error_rate_pct > config.sla_error_rate_pct:
+        violations.append(
+            f"Error rate {agg.error_rate_pct:.2f}% exceeds SLA {config.sla_error_rate_pct}%"
+        )
+    return violations

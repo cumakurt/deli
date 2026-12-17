@@ -1,0 +1,257 @@
+{% from "flags.html" import flag %}
+{% macro t(tr,en) -%}<span data-en="{{ en }}">{{ tr }}</span>{%- endmacro %}
+{% macro icon(name) -%}<svg class="icon" aria-hidden="true"><use href="#i-{{ name }}"/></svg>{%- endmacro %}
+{% macro field(name,label,placeholder='',min=0,step='any') %}
+<label>{{ label }}<input type="number" name="{{ name }}" placeholder="{{ placeholder }}" min="{{ min }}" step="{{ step }}"></label>
+{% endmacro %}
+{% macro stress_field(name,label,value,min=0,step='any') %}
+<label>{{ label }}<input type="number" data-key="{{ name }}" value="{{ value }}" min="{{ min }}" step="{{ step }}" required></label>
+{% endmacro %}
+{% set logo %}{% include "logo.svg" %}{% endset %}
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <link rel="icon" href="data:image/svg+xml,{{ logo|urlencode }}">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="deli" content="{{ token }}">
+  <title>deli · Performans testi</title>
+  <link rel="stylesheet" href="/portal.css">
+  <script defer src="/studio.js"></script>
+  <script defer src="/portal.js"></script>
+</head>
+<body>
+{% include "icons.html" %}
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7 0l4-4a5 5 0 0 0-7-7l-2 2M14 11a5 5 0 0 0-7 0l-4 4a5 5 0 0 0 7 7l2-2"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M6 4v16l14-8z" fill="currentColor"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+  <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 4v6h6M3 10a9 9 0 1 1 1 7M12 7v5l4 2"/></symbol>
+</svg>
+<header><div class="wrap bar">
+  <a class="brand" href="#test">{{ logo }}deli</a>
+  <nav><a href="#test">{{ icon('grid') }}{{ t('Test merkezi','Test center') }}</a><a href="#projects">{{ icon('layers') }}{{ t('Projeler','Projects') }}</a><a href="#reports">{{ icon('chart') }}{{ t('Raporlar','Reports') }}</a></nav>
+  <span id="online"><i></i>Yerel bağlantı</span>
+  <div class="languages" role="group" aria-label="Dil">
+    {% for lang, name in [('tr','Türkçe'),('en','English')] %}
+    <button lang="{{ lang }}" title="{{ name }}" aria-label="{{ name }}" aria-pressed="{{ 'true' if lang=='tr' else 'false' }}">{{ flag(lang) }}<span>{{ lang|upper }}</span></button>
+    {% endfor %}
+  </div>
+  <button id="theme" title="Temayı değiştir" aria-label="Temayı değiştir">{{ icon('moon') }}{{ icon('sun') }}</button>
+</div></header>
+<main class="wrap">
+  <div id="error" role="alert" hidden></div>
+  <section id="projects" hidden>
+    <div class="heading row"><div><h1>{{ t('Projeler','Projects') }}</h1><p>{{ t('Yerel kayıtlar ve zamanlanmış testler','Local projects and scheduled tests') }}</p></div>
+      <a href="#test" class="button">{{ icon('settings') }}{{ t('Test düzenleyici','Test editor') }}</a></div>
+    <div class="layout">
+      <form class="card" id="schedule">
+        <h2>{{ icon('calendar') }}{{ t('Test planla','Schedule test') }}</h2>
+        <label>{{ t('Proje','Project') }}<select id="jobProject" required></select></label>
+        <label>{{ t('Yerel tarih ve saat','Local date and time') }}<input type="datetime-local" required id="when"></label>
+        <label>{{ t('Tekrar','Repeat') }}<select id="period">
+          <option value="0" data-en="Once">Bir kez</option><option value="3600" data-en="Hourly">Saatlik</option>
+          <option value="86400" data-en="Every 24 hours">24 saatte bir</option><option value="604800" data-en="Weekly">Haftalık</option>
+        </select></label>
+        <p>{{ t('Portal veya CLI zamanlayıcısı açık olmalı. Geciken işler ilk fırsatta bir kez çalışır.','Keep the portal or CLI scheduler running. Overdue jobs run once when available.') }}</p>
+        <button class="solid">{{ t('Planla','Schedule') }}</button>
+      </form>
+      <section class="card">
+        <h2>{{ icon('layers') }}{{ t('Kayıtlı projeler','Saved projects') }}</h2>
+        <div id="saved"></div>
+        <h2>{{ icon('timer') }}{{ t('Zamanlanmış testler','Scheduled tests') }}</h2>
+        <div id="jobs"></div>
+      </section>
+    </div>
+  </section>
+  <section id="test">
+    <div class="heading row">
+      <div><h1>{{ t('Performans testi','Performance test') }}</h1><p>{{ t('Hedefini seç, yükü ayarla ve sonuçları canlı izle.','Choose a target, set the load and watch results in real time.') }}</p></div>
+      <button id="sample">{{ icon('bolt') }}{{ t('Yerel örneği yükle','Load local example') }}</button>
+    </div>
+    <div class="layout">
+      <form class="card" id="setup">
+        <h2>{{ icon('settings') }}{{ t('Test ayarları','Test settings') }}</h2>
+        <fieldset id="controls">
+          <div class="tabs">
+            <label><input type="radio" name="source" value="url" checked>{{ icon('link') }}URL</label>
+            <label><input type="radio" name="source" value="collection">{{ icon('layers') }}Postman</label>
+            <label><input type="radio" name="source" value="jmeter">{{ icon('file') }}JMeter</label>
+          </div>
+          <label data-source="url">{{ t('Hedef URL','Target URL') }}
+            <span class="url"><select name="method" aria-label="HTTP">{% for method in ['GET','POST','PUT','PATCH','DELETE','HEAD','OPTIONS'] %}<option>{{ method }}</option>{% endfor %}</select><input type="url" name="url" required pattern="https?://.+" placeholder="https://api.example.com/health"></span>
+          </label>
+          <div data-source="url" id="targetList">
+            <div class="target-tools">
+              <label class="upload">
+                <input name="targets" type="file" accept=".txt,.list,text/plain">
+                {{ icon('file') }}{{ t('URL listesi yükle','Upload URL list') }}
+                <span class="filename"></span>
+              </label>
+              <button id="clearTargets" type="button" hidden>{{ t('Kaldır','Clear') }}</button>
+            </div>
+            <p>{{ t('TXT dosyasında her satıra bir HTTP veya HTTPS adresi yazın.','Use one HTTP or HTTPS URL per line in a TXT file.') }}</p>
+            <p id="targetCount" role="status" hidden></p>
+            <p id="targetHint" hidden>{{ t('Her kullanıcı listedeki adresleri sırayla ziyaret eder. Yöntem, başlıklar ve kimlik bilgileri tüm adreslere uygulanır.','Each user visits the URLs in order. The method, headers and credentials apply to every URL.') }}</p>
+          </div>
+          <details data-source="url" id="editor">
+            <summary>{{ icon('file') }}{{ t('HTTP isteği ve kimlik doğrulama','HTTP request and authentication') }}{{ icon('chevron') }}</summary>
+            <label>{{ t('Sorgu parametreleri','Query parameters') }}<textarea name="query" rows="2" placeholder="page=1"></textarea></label>
+            <label>{{ t('İstek başlıkları','Headers') }}<textarea name="header" rows="2" placeholder="Content-Type: application/json"></textarea></label>
+            <label>{{ t('İstek gövdesi','Request body') }}<textarea name="body" rows="3" spellcheck="false"></textarea></label>
+            <label>{{ t('Kimlik doğrulama','Authentication') }}<select name="auth">
+              <option value="none" data-en="None">Yok</option><option value="bearer">Bearer</option><option value="basic">Basic</option><option value="api-key">API Key</option><option value="oauth2">OAuth 2.0 · Client credentials</option>
+            </select></label>
+            <label id="identity">{{ t('Kullanıcı / İstemci kimliği','Username / Client ID') }}<input name="auth-user" required autocomplete="off"></label>
+            <label id="keyHeader">{{ t('API anahtarı başlığı','API key header') }}<input name="api-key-header" value="X-API-Key" required></label>
+            <div id="oauth"><label>Token URL<input type="url" name="token-url" required></label><label>Scope<input name="scope"></label></div>
+            <div id="secret">
+              <label>{{ t('Tek kullanımlık parola veya anahtar','Secret for this run') }}<input type="password" autocomplete="new-password" name="auth-secret"></label>
+              <label>{{ t('Veya ortam değişkeni','Or environment variable') }}<input name="secret-env" pattern="DELI_SECRET_[A-Za-z0-9_]+" placeholder="DELI_SECRET_API"></label>
+            </div>
+          </details>
+          <div data-source="collection" hidden>
+            <label>{{ t('Postman koleksiyonu','Postman collection') }}<span class="upload"><input type="file" name="collection" required accept=".json">{{ t('Dosya seç','Choose file') }}<span class="filename"></span></span></label>
+            <label>{{ t('Ortam dosyası (isteğe bağlı)','Environment file (optional)') }}<span class="upload"><input type="file" name="environment" accept=".json">{{ t('Dosya seç','Choose file') }}<span class="filename"></span></span></label>
+          </div>
+          <label data-source="jmeter" hidden>{{ t('JMeter planı','JMeter plan') }}<span class="upload"><input type="file" name="jmeter" required accept=".jmx,.xml">{{ t('Dosya seç','Choose file') }}<span class="filename"></span></span></label>
+          <label id="variables" hidden>{{ t('Değişkenler','Variables') }}<textarea name="env" placeholder="baseUrl=http://localhost:8080" rows="2"></textarea></label>
+          <div class="pair">
+            <label>{{ t('Test türü','Test type') }}<select name="mode"><option value="load" data-en="Load test">Yük testi</option><option value="stress" data-en="Stress test">Stres testi</option><option value="smoke" data-en="Smoke test">Doğrulama</option></select></label>
+            <label id="scenario">{{ t('Senaryo','Scenario') }}<select name="scenario"><option value="">Varsayılan</option><option value="constant" data-en="Constant">Sabit</option><option value="gradual" data-en="Gradual">Kademeli</option><option value="spike" data-en="Spike">Ani yük</option>
+              <option value="step" data-en="Step load">Basamaklı yük</option>
+              <option value="wave" data-en="Wave">Dalga</option>
+              <option value="soak" data-en="Soak">Uzun süreli</option>
+              <option value="recovery" data-en="Recovery">Toparlanma</option>
+              <option value="rps" data-en="Constant RPS">Sabit RPS</option>
+              <option value="custom" data-en="Custom">Özel profil</option></select></label>
+          </div>
+          <div id="load">
+            <div class="pair" id="basicLoad">{{ field('users',t('Sanal kullanıcı','Virtual users'),'10',1,1) }}{{ field('duration',t('Süre (sn)','Duration (s)'),'60',0.001) }}</div>
+            <div class="pair" id="spike" hidden>{{ field('spike-users',t('Ek kullanıcı','Extra users'),'',1,1) }}{{ field('spike-duration',t('Ani yük süresi (sn)','Spike duration (s)'),'',0.001) }}</div>
+            <div id="stepLength">{{ field('step-seconds',t('Basamak veya yarım dalga (sn)','Step or half wave (s)'),'10',0.01) }}</div>
+            <div id="stepSize">{{ field('step-users',t('Artış miktarı','Users per step'),'1',1,1) }}</div>
+            <div id="designer" hidden>
+              <p>{{ t('Yükü değiştirmek için grafikteki sütunları sürükle.','Drag the bars to adjust the load.') }}</p>
+              <canvas id="profile" width="600" height="220"></canvas>
+              <label>{{ t('Süre (sn):kullanıcı','Duration (s):users') }}<input name="stages" value="5:1,10:5,5:1" required></label>
+              <div class="row"><button type="button" id="addStage">+ {{ t('Aşama','Stage') }}</button><button type="button" id="removeStage">− {{ t('Aşama','Stage') }}</button></div>
+            </div>
+            <div id="rate">{{ field('rps',t('Hedef istek / sn','Target requests / s'),'',0.001) }}</div>
+            <details id="advanced">
+              <summary>{{ icon('settings') }}{{ t('Gelişmiş ayarlar','Advanced settings') }}{{ icon('chevron') }}</summary>
+              <div class="pair">{{ field('ramp-up',t('Artış süresi (sn)','Ramp-up (s)'),'0') }}{{ field('iterations',t('Kullanıcı başına tur','Iterations per user'),'0',0,1) }}</div>
+              {{ field('think-time',t('İstekler arası bekleme (ms)','Think time (ms)'),'0') }}
+              <div class="pair">{{ field('sla-p95','SLA P95 (ms)') }}{{ field('sla-p99','SLA P99 (ms)') }}</div>
+              {{ field('sla-error-rate',t('SLA hata oranı (%)','SLA error rate (%)')) }}
+              <label>{{ t('Yük ayarları (YAML)','Load settings (YAML)') }}<span class="upload"><input name="loadFile" type="file" accept=".yaml,.yml">{{ t('Dosya seç','Choose file') }}<span class="filename"></span></span></label>
+              <p>{{ t('Boş alanlar dosyadaki değerleri kullanır. Girdiğin değerler dosyadakilerin yerini alır.','Leave fields blank to use the file settings. Values you enter override the file.') }}</p>
+            </details>
+          </div>
+          <section id="stress" hidden>
+            <label>{{ t('Stres senaryosu','Stress scenario') }}
+              <select id="preset">
+                <option value="linear_overload" data-en="Linear overload">Doğrusal artış</option>
+                <option value="spike_stress" data-en="Spike stress">Ani stres</option>
+                <option value="soak_stress" data-en="Soak stress">Uzun süreli stres</option>
+                <option value="yaml" data-en="YAML file">YAML dosyası</option>
+              </select>
+            </label>
+            <div id="stressFields">
+              <div class="pair" id="soak">
+                {{ stress_field('soak_users',t('Sabit kullanıcı','Soak users'),2,1,1) }}
+                {{ stress_field('soak_duration_seconds',t('Sabit süre (sn)','Soak duration (s)'),60,0.001) }}
+              </div>
+              <div class="pair" id="burst">
+                {{ stress_field('spike_users',t('Ani kullanıcı','Spike users'),10,1,1) }}
+                {{ stress_field('spike_hold_seconds',t('Ani yük süresi (sn)','Spike duration (s)'),10,0.001) }}
+              </div>
+              <div class="pair" id="ramp">
+                {{ stress_field('initial_users',t('İlk kullanıcı sayısı','Initial users'),2,1,1) }}
+                {{ stress_field('max_users',t('Üst sınır','Maximum users'),10,1,1) }}
+                {{ stress_field('step_users',t('Kullanıcı artışı','Users per step'),2,1,1) }}
+                {{ stress_field('step_interval_seconds',t('Aşama süresi (sn)','Step duration (s)'),10,0.001) }}
+              </div>
+              {{ stress_field('think_time_ms',t('İstekler arası bekleme (ms)','Think time (ms)'),100) }}
+              <details>
+                <summary>{{ icon('settings') }}{{ t('SLA eşikleri','SLA thresholds') }}{{ icon('chevron') }}</summary>
+                <div class="pair">
+                  {{ stress_field('sla_p95_ms','P95 (ms)',500,0.001) }}
+                  {{ stress_field('sla_p99_ms','P99 (ms)',1000,0.001) }}
+                  {{ stress_field('sla_error_rate_pct',t('Hata (%)','Errors (%)'),1) }}
+                  {{ stress_field('sla_timeout_rate_pct',t('Zaman aşımı (%)','Timeouts (%)'),5) }}
+                </div>
+              </details>
+            </div>
+            <div id="stressYaml">
+              <label>{{ t('YAML dosyasından aktar','Import from YAML') }}<span class="upload"><input type="file" id="stressFile" accept=".yaml,.yml">{{ t('Dosya seç','Choose file') }}<span class="filename"></span></span></label>
+              <label>{{ t('Stres ayarları (YAML)','Stress settings (YAML)') }}<textarea rows="11" name="config" required spellcheck="false"></textarea></label>
+            </div>
+          </section>
+          <p id="smoke" hidden>{{ t('5 kullanıcı, birer tur. Önce dosyalar ve değişkenler doğrulanır.','5 users, one iteration each. Files and variables are validated first.') }}</p>
+          <details id="checks">
+            <summary>{{ icon('check') }}{{ t('Veri ve yanıt kontrolleri','Data and assertions') }}{{ icon('chevron') }}</summary>
+            <label>{{ t('Veri satırları (CSV / JSON)','Data rows (CSV / JSON)') }}<span class="upload"><input name="dataset" type="file" accept=".csv,.json">{{ t('Dosya seç','Choose file') }}<span class="filename"></span></span></label>
+            <p>{{ t('Her turda bir satır kullanılır. Alanları çift süslü parantezle yazın.','Use double braces for columns. Each iteration uses one row.') }} <code>{% raw %}{{id}}{% endraw %}</code></p>
+            {{ field('expect-status',t('Beklenen durum kodu','Expected status'),'200–399',100,1) }}
+            <label>{{ t('Yanıtta aranacak metin','Response must contain') }}<input name="expect-text"></label>
+            <label>{{ t('JSON alanı ve değeri','JSON path and value') }}<textarea rows="2" name="expect-json" placeholder='data.0.active=true'></textarea></label>
+          </details>
+          <details id="integrations">
+            <summary>{{ icon('globe') }}{{ t('Bildirimler ve CI/CD','Notifications and CI/CD') }}{{ icon('chevron') }}</summary>
+            <p>{{ t('Etkinleştirmek için ilgili ortam değişkenlerini tanımla. Yalnızca özet ölçümler gönderilir.','Configure environment variables to enable channels. Only summary metrics are sent.') }}</p>
+            {% for channel,env in [('slack','DELI_SLACK_URL'),('teams','DELI_TEAMS_URL'),('email','DELI_SMTP_HOST')] %}
+            <label><input type="checkbox" data-channel="{{ channel }}" disabled> {{ channel|capitalize }} · <code>{{ env }}</code></label>
+            {% endfor %}
+            <p>{{ t('CI için projeyi kaydet ve JUnit raporunu kullan.','Save the project and use its JUnit report in CI.') }}</p>
+            <code>deli workspace run "project"</code>
+          </details>
+          <label id="fail"><input type="checkbox" name="fail">{{ t('Hata veya eşik aşımında başarısız say','Fail on errors or threshold breaches') }}</label>
+        </fieldset>
+        <div class="savebar"><input id="projectName" aria-label="Project" placeholder="Proje adı" maxlength="100"><button type="button" id="save">{{ t('Kaydet','Save') }}</button></div>
+        <p id="notice" role="status"></p>
+        <div class="actionbar">
+        <button id="start" class="primary" type="submit">{{ icon('play') }}{{ t('Testi başlat','Start test') }}</button>
+        <button id="stop" type="button" hidden>Testi durdur</button>
+        </div>
+        <p class="hint">{{ t('Yalnızca test iznin olan hedefleri kullan.','Only test targets you have permission to use.') }}</p>
+      </form>
+      <section class="card" id="monitor">
+        <div class="row"><h2>{{ icon('pulse') }}{{ t('Canlı ölçümler','Live metrics') }}</h2><span id="status" class="badge" role="status">Hazır</span></div>
+        <div class="stats">
+          {% for key,title,glyph in [('total',t('Toplam istek','Total requests'),'layers'),('tps',t('İstek / sn','Requests / s'),'bolt'),('error',t('Hata oranı','Error rate'),'alert'),('p95','P95 · ms','timer')] %}
+          <article class="{{ key }}"><div>{{ icon(glyph) }}{{ title }}</div><b id="stat-{{ key }}">—</b></article>
+          {% endfor %}
+        </div>
+        <div class="row chart-head">
+          <select id="metric" aria-label="Grafik ölçümü"><option value="tps" data-en="Requests / s">İstek / sn</option><option value="p50">P50 · ms</option><option value="p95">P95 · ms</option><option value="p99">P99 · ms</option><option value="users" data-en="Active users">Aktif kullanıcı</option><option value="failed" data-en="Failures">Hatalar</option><option value="error" data-en="Error rate (%)">Hata oranı (%)</option><option value="total" data-en="Total requests">Toplam istek</option></select>
+          <span>{{ icon('timer') }}<time id="clock">00:00</time></span>
+        </div>
+        <div id="plot">
+          <canvas id="chart" aria-label="Zamana göre ölçümler"></canvas>
+          <div id="empty">{{ icon('pulse') }}<b>{{ t('Ölçüm bekleniyor','Waiting for metrics') }}</b><p>{{ t('Test başladığında grafik burada görünecek.','The chart will appear when the test starts.') }}</p></div>
+        </div>
+        <div class="readings" id="readings" hidden></div>
+        <div id="result" class="row" hidden><span></span><a class="button" target="_blank" rel="noopener">{{ t('Raporu aç','Open report') }} {{ icon('arrow') }}</a></div>
+        <details id="logs" hidden><summary>{{ t('Çalışma günlüğü','Run log') }}{{ icon('chevron') }}</summary><pre></pre></details>
+      </section>
+    </div>
+  </section>
+  <section class="card" id="history">
+    <div class="row"><h2>{{ icon('history') }}<span>Son testler</span></h2><a href="#reports">{{ t('Tüm raporlar','All reports') }} {{ icon('arrow') }}</a>
+    <input id="search" type="search" placeholder="Hedef veya test türü ara" aria-label="Rapor ara" hidden></div>
+    <div id="comparison" hidden>
+      <div class="pair"><label>{{ t('Önceki test','Baseline') }}<select id="before"></select></label>
+      <label>{{ t('Sonraki test','Candidate') }}<select id="after"></select></label></div>
+      <button class="solid" id="compare">{{ t('Karşılaştır','Compare') }}</button>
+      <div id="diff" class="scroll"></div>
+    </div>
+    <div class="scroll"><table>
+      <thead><tr><th>{{ t('Tarih','Date') }}</th><th>{{ t('Hedef','Target') }}</th><th>{{ t('Test türü','Test type') }}</th><th>{{ t('İstek','Requests') }}</th><th>{{ t('Sonuç','Result') }}</th><th>{{ t('Raporlar','Reports') }}</th></tr></thead><tbody></tbody>
+    </table></div>
+    <p id="noReports">Henüz rapor yok.</p>
+  </section>
+  <dialog id="findings"><div class="row"><h2>{{ t('Performans bulguları','Performance findings') }}</h2><button aria-label="Close" id="closeFindings">{{ icon('close') }}</button></div><div id="insights"></div></dialog>
+  <footer>deli v{{ version }} · Web GUI</footer>
+</main>
+</body></html>

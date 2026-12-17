@@ -5,8 +5,6 @@ from __future__ import annotations
 import asyncio
 from unittest.mock import patch
 
-import pytest
-
 from deli.models import LoadScenario, ParsedRequest, RequestResult, RunConfig
 from deli.scenarios import active_users_at, expected_active_users, run_scenario
 
@@ -110,13 +108,11 @@ def test_run_scenario_empty_requests_returns_immediately() -> None:
     assert start <= end
 
 
-@pytest.mark.skip(
-    reason="run_scenario with mocks can block in some envs; covered by integration test"
-)
 def test_run_scenario_constant_mock_execute() -> None:
     queue: asyncio.Queue = asyncio.Queue(maxsize=1000)
-    config = _config(LoadScenario.CONSTANT, users=2, duration_seconds=0.02)
-    req = ParsedRequest(name="R", method="GET", url="https://httpbin.org/get")
+    config = _config(LoadScenario.CONSTANT, users=2, duration_seconds=1)
+    config.iterations = 2
+    req = ParsedRequest(name="R", method="GET", url="https://example.test/get")
     result = RequestResult(
         request_name="R",
         folder_path="",
@@ -146,3 +142,4 @@ def test_run_scenario_constant_mock_execute() -> None:
             start, end = _arun(run_scenario(config, [req], queue))
     assert start <= end
     assert end >= start
+    assert queue.qsize() == 6  # Two users, each producing two results and a sentinel

@@ -1,20 +1,21 @@
 # deli
 
-**deli**, yüksek performanslı, hafif ve modern bir yük testi (load testing) motorudur. Hız, düşük kaynak tüketimi ve geliştirici deneyimine odaklanır.
+**deli** ile tek bir URL’yi, bir hedef listesini, Postman koleksiyonunu veya JMeter planını test edin. Yükü web portalından ayarlayın, yanıt sürelerini canlı izleyin ve sonuçları çevrimdışı açılan HTML raporunda inceleyin. Aynı test motorunu terminalden ve CI işlerinde de kullanabilirsiniz.
 
-**Dil:** [Türkçe](README.tr.md) | [English](README.md)
+[Türkçe](README.tr.md) · [English](README.md) · [AppImage](#taşınabilir-linux-appimage) · [Hızlı başlangıç](#hızlı-başlangıç) · [CLI](#cli-referansı)
 
----
+![Türkçe test merkezi, üç yerel URL için özel yük profili ve canlı ölçümler](docs/screenshots/portal-tr.png)
 
-- **Çalıştırma motoru:** Çalışma başına tek client, yüksek bağlantı limiti, hızlı tüketim, düşük ek yük
-- **Yığın:** asyncio + httpx (HTTP/2) + uvloop, raporlar için orjson
-- **Yük testi:** YAML config (kullanıcı, ramp-up, süre, senaryo), constant/gradual/spike
-- **Stres testi** (`-s`): Eşik aşılana kadar fazlı ramp; kırılma noktası, bozulma tespiti
-- **Raporlar:** HTML (ECharts), JUnit, JSON
+## Özellikler
 
-Yerel ve Docker içinde çalışır (durumsuz, konteyner dostu).
-
----
+| İşlem | Seçenekler |
+|---|---|
+| Hedef seçme | Tek URL, satır başına bir adres içeren TXT dosyası, Postman v2.1 veya JMeter JMX |
+| İstek hazırlama | HTTP yöntemi, başlıklar, sorgu, gövde, kimlik doğrulama, CSV veya JSON verisi |
+| Yanıt doğrulama | HTTP durum kodu, metin ve JSON alanları, P95, P99 ve hata oranı eşikleri |
+| Yükü yönetme | Dokuz yük profili, sürüklenebilir aşamalar ve kademeli stres testleri |
+| Sonuçları inceleme | Canlı grafikler, iki testi karşılaştırma, HTML, JSON, JUnit XML ve CSV |
+| Tekrarlama | Yerel projeler, zamanlama, CI örnekleri ve isteğe bağlı Slack, Teams veya e-posta bildirimleri |
 
 ## Yasal ve sorumlu kullanım
 
@@ -27,7 +28,32 @@ Yerel ve Docker içinde çalışır (durumsuz, konteyner dostu).
 
 ---
 
-## Gereksinimler
+## Taşınabilir Linux AppImage
+
+Hazır `.AppImage` dosyasını aynı işlemci mimarisine sahip, glibc kullanan bir Linux bilgisayara kopyalayın. Python, çalışma bağımlılıkları, portal ve çevrimdışı rapor grafikleri pakete dahildir. Portal için sistemde bir web tarayıcısı gerekir. FUSE kullanılamıyorsa paket kendini geçici bir dizine çıkarır.
+
+```bash
+chmod +x deli-1.0.0-x86_64.AppImage
+./deli-1.0.0-x86_64.AppImage           # Web portalı
+./deli-1.0.0-x86_64.AppImage --help    # CLI seçenekleri
+```
+
+Çalıştırma izni verdikten sonra dosyayı çift tıklayarak da açabilirsiniz. Aşağıdaki komutlarda `deli` yerine AppImage yolunu kullanın. CLI dosya yolları komutu verdiğiniz dizine göredir.
+
+Portal projeleri, zamanlamalar ve raporlar varsayılan olarak `~/.local/share/deli/webgui/` altında tutulur. `XDG_DATA_HOME` veya `DELI_WORKSPACE` tanımlıysa bu konum değişir. Verileri de taşımak için uygulama kapalıyken çalışma dizininin tamamını kopyalayın. Örneğin USB bellekteki çalışma alanını `DELI_WORKSPACE="$PWD/veriler" ./deli-1.0.0-x86_64.AppImage` ile açabilirsiniz. Mevcut projeler ve test geçmişi derlemeye dahil edilmez.
+
+### AppImage oluşturma
+
+Linux x86_64 veya aarch64 üzerinde proje kökünden `make appimage` ya da `./scripts/build-appimage.sh` çalıştırın. Her mimari için o mimaride derleyin. Derleme makinesinde Bash, uv, curl, tar, temel GNU araçları, C derleyicisi ve ilk derlemede internet erişimi gerekir. Betik taşınabilir CPython 3.13 ve uygulama bağımlılıklarını hazırlar, uruntime dosyasının SHA-256 özetini doğrular ve açılışı sınar.
+
+```bash
+make appimage
+(cd dist && sha256sum -c deli-*.AppImage.sha256)
+```
+
+`dist/` dizinindeki tek `.AppImage` dosyasını dağıtmanız yeterlidir. Yanındaki `.sha256` dosyası aktarım sonrası doğrulama içindir.
+
+## Kaynaktan çalıştırma gereksinimleri
 
 - Python 3.11+
 - Postman Collection v2.1 (JSON dışa aktarma) — yalnızca `-c` kullanıldığında
@@ -52,15 +78,98 @@ pip install -e .
 
 ---
 
-## Hızlı başlangıç
-
-Kurulumu doğrulamanın en hızlı yolu, test etme yetkiniz olan bir URL'ye kısa bir manuel yük testi çalıştırmaktır:
+## Web portalı ve doğrudan URL testi
 
 ```bash
-deli -m https://httpbin.org/get -o report.html --users 5 --duration 10 --no-live
+deli --webgui
 ```
 
-5 sanal kullanıcı 10 saniye boyunca GET isteği gönderir ve `report.html` oluşturur. Raporu tarayıcıda açarak TPS, gecikme yüzdelikleri ve endpoint istatistiklerini inceleyin.
+Portal tarayıcıda açılır. Gerekirse terminaldeki `http://127.0.0.1:…` adresini açın. Portal yalnızca bu bilgisayarda dinler. Kapatmak için terminalde Ctrl+C kullanın.
+
+- Üst çubuktaki **🇹🇷 TR** ve **🇬🇧 EN** düğmeleriyle test sürerken de dil değiştirebilirsiniz. Raporlar seçtiğiniz dilde açılır.
+- **URL** sekmesinde HTTP veya HTTPS adresini girin. Yerel bir deneme için **Yerel örneği yükle** ve ardından **Testi başlat** seçeneğini kullanın.
+- **Postman** ve **JMeter** sekmelerinde koleksiyon veya JMX dosyası seçin. Değişkenleri her satıra bir `ANAHTAR=değer` gelecek şekilde yazın. Postman ortam dosyası da yükleyebilirsiniz.
+- Yük ve stres testlerini formdan veya YAML ile yapılandırın. Dosya hedeflerinde **Doğrulama** seçeneği beş kullanıcıyla birer tur çalışır. Portal aynı anda bir test çalıştırır. Canlı ölçümlerde stres testinin istek toplamı tüm aşamaları, hız, hata oranı ve P95 ise güncel aşamayı kapsar.
+- **Raporlar** ekranında portal geçmişini arayın, etkileşimli HTML raporunu açın veya HTML, JSON ve JUnit XML dosyalarını indirin. Yük ve doğrulama testlerinde ham örnekler de bulunur. Karşılaştırma, CSV ve yazdırma seçenekleri HTML raporundadır.
+
+Kaydedilmeyen proje dosyaları geçicidir. Raporlar çalışma dizininde `reports/webgui/` altında her test için ayrı kaydedilir. Raporlar hedef bilgileri içerebilir. Yalnızca güvendiğiniz dosyaları ve test izniniz olan hedefleri kullanın.
+
+Tek bir URL için CLI üzerinden GET yük testi de çalıştırabilirsiniz. Postman, JMeter veya YAML dosyası gerekmez.
+
+```bash
+deli --url http://127.0.0.1:8080/health --users 2 --duration 10 -o health.html
+```
+
+### Dosyadan birden fazla URL yükleme
+
+**URL → URL listesi yükle** ile [örnek dosya](examples/targets.txt) biçiminde bir UTF-8 TXT dosyası seçin. Her satıra bir HTTP veya HTTPS adresi yazın. Boş satırlar ve `#` ile başlayan yorumlar atlanır. Geçersiz satırlar düzeltilmeden test başlamaz. **Kaldır** ile tek URL girişine dönebilirsiniz.
+
+Her sanal kullanıcı bir turda tüm adresleri dosya sırasıyla ziyaret eder. Tekrarlanan satırlar korunur. Süre sınırı dolarsa son tur yarıda kalabilir. Yöntem, gövde, başlıklar ve kimlik bilgileri tüm hedefler için ortaktır. Kimlik doğrulama kullanmadan önce listedeki tüm adresleri kontrol edin. Dosya, projeyi kaydettiğinizde projenin parçası olur.
+
+```bash
+deli --url-file examples/targets.txt --users 2 --iterations 1 --duration 30
+```
+
+## HTTP editörü ve veriyle test
+
+**HTTP isteği ve kimlik doğrulama** bölümünde yöntemi, gövdeyi, satır başına bir başlığı ve sorgu parametrelerini düzenleyin. **Veri ve yanıt kontrolleri** bölümünden UTF-8 CSV veya nesne dizisi içeren JSON seçebilirsiniz. Sütun adlarını `{{id}}` biçiminde kullanın. JMeter değişkenleri `${id}` biçimini de destekler. Her sanal kullanıcı yeni tura başladığında paylaşılan listeden sıradaki satırı alır. Son satırdan sonra başa dönülür.
+
+```bash
+deli --url http://127.0.0.1:8080/items --method POST \
+  --header 'Content-Type: application/json' --query 'lang=tr' \
+  --body '{"id":{{id}}}' --data-file items.csv \
+  --expect-status 201 --expect-text created --expect-json 'result.active=true' \
+  --users 2 --iterations 1 --fail-on-error
+```
+
+`items.csv` dosyasının ilk satırına `id`, sonraki satırlara birer sayı yazın. Metin yerleştirme ham olarak yapılır. JSON değerlerinin tırnaklarına dikkat edin. `--expect-json` tekrar edilebilir ve `data.0.name="demo"` gibi yolları destekler. Belirlenen durum kodu varsayılan 200–399 aralığının yerini alır. Yanıt kontrolleri plandaki her isteğe uygulanır.
+
+URL modunda `--auth bearer|basic|api-key|oauth2` ile `--secret-env DELI_SECRET_API` kullanabilirsiniz. Basic ve OAuth için `--auth-user`, OAuth 2.0 istemci kimlik bilgileri akışı için ayrıca `--token-url` ve gerekirse `--scope` verin. API anahtarının varsayılan başlığı `X-API-Key`, değiştirmek için `--api-key-header` kullanın. Doğrudan `--auth-secret` komut geçmişinde görünebilir. Kayıtlı projelerde ortam değişkeni kullanın.
+
+### Yük profilleri ve analiz
+
+| Senaryo | Davranış |
+|---|---|
+| `step` | `--step-seconds` aralıklarla `--step-users` kadar artar, `--users` sınırında kalır. |
+| `wave` | Bir kullanıcı ile üst sınır arasında gidip gelir. Yarım dalganın süresini `--step-seconds` belirler. |
+| `soak` | Seçilen kullanıcı sayısını uzun bir `--duration` boyunca korur. |
+| `recovery` | Sürenin ilk %25’inde bir kullanıcı, %25–65 arasında tam yük, ardından bir kullanıcı çalışır. İlk hatasız saniyede P95 başlangıçtaki en yüksek saniyelik P95’in %110'una düştüğünde toparlanma kaydedilir. Yetersiz veride değer boş kalır. |
+| `rps` | `--rps` toplam istek başlatma hızını hedefler. Kullanıcı sayısı ve gecikme ulaşılabilir hızı sınırlar. |
+| `custom` | `--stages '5:1,10:3,5:1'` sırasıyla 5, 10 ve 5 saniyelik aşamalar oluşturur. Portalda sütunları sürükleyin. Süre ve en yüksek kullanıcı sayısı aşamalardan hesaplanır. |
+
+YAML karşılıkları `step_seconds`, `step_users`, `rps` ve `stages`. Değişken aşamalarda `iterations: 0` kullanın. **Raporlar** ekranında iki yük veya iki stres raporunu karşılaştırabilirsiniz. **Analiz** başarı oranını, gecikmeyi ve eşik aşımlarını özetler. **Sil** seçeneğinden sonra aynı satırda **Kalıcı olarak sil** veya **Vazgeç** düğmesine basın. Proje ve plan korunur.
+
+**Raporlar** ekranında önceki ve sonraki testi seçip **Karşılaştır** düğmesine basın. Bu örnekte süre ve kullanıcı sayısı değişti. Bir kod değişikliğinin etkisini ölçmek için iki çalışmada da aynı hedef listesini ve yük profilini kullanın.
+
+![Yerel test geçmişinde iki çalışmanın istek hızı, hata oranı ve gecikme karşılaştırması](docs/screenshots/history-tr.png)
+
+### Projeler, zamanlama ve CI/CD
+
+Formda proje adını yazıp **Kaydet** düğmesine basın. **Projeler** ekranında düzenleme, çalıştırma, JSON indirme ve zamanlama seçenekleri bulunur. Normal test yüklemeleri geçicidir. Kaydedilen projelerde form ve dosya içerikleri yerel SQLite veritabanında açık metin olarak saklanır. Başlık, URL, ortam dosyası veya veri satırlarına gizli bilgi koymayın. Projeyi güncellemek bekleyen planlarını kaldırır. Kayıtlar varsayılan olarak `reports/webgui/` altındadır. Farklı bir dizin için `DELI_WORKSPACE` tanımlayın.
+
+```bash
+deli workspace save health examples/ci/project.json
+deli workspace list
+deli workspace run health
+deli workspace history
+deli workspace compare onceki.json sonraki.json
+deli workspace schedule health 2030-01-01T10:00 --period 86400
+deli workspace scheduler
+```
+
+Yerel saat kullanılır. `--period` verilmezse test bir kez çalışır. Tekrar seçenekleri saniye cinsinden 3600, 86400 ve 604800. Portal veya CLI zamanlayıcısının açık olması gerekir. Kaçırılan tekrarlar ilk fırsatta tek çalışmaya indirilir. `deli workspace cancel ID` planı iptal eder. `deli workspace delete TEST_ID` raporu onaysız siler.
+
+**Bildirimler ve CI/CD** seçeneklerinin etkinleşmesi için portalı açmadan önce `DELI_SLACK_URL`, `DELI_TEAMS_URL` veya e-posta için `DELI_SMTP_HOST`, `DELI_SMTP_FROM`, `DELI_SMTP_TO` tanımlayın. SMTP, STARTTLS ve varsayılan olarak 587 numaralı portu kullanır. Gerekirse `DELI_SMTP_PORT`, `DELI_SMTP_USER`, `DELI_SMTP_PASSWORD` tanımlayın. CLI örneği `--notify slack,teams,email`. Kanalları açıkça seçtiğinizde raporun sayısal özeti gönderilir. Bildirim hatası test sonucunu değiştirmez.
+
+[GitHub Actions](examples/ci/github-actions.yml) ve [GitLab CI](examples/ci/gitlab-ci.yml) şablonlarında önce kendi test servisinizi başlatın. [Örnek proje](examples/ci/project.json) yerel `/health` yolunu bekler. `fail` etkin olduğunda başarısız yük veya stres kontrolü çıkış kodu 2 üretir. CI çıktısına yalnızca gereken raporları ekleyin.
+
+## Hızlı başlangıç
+
+1. AppImage dosyasını açın veya kurulumdan sonra `deli --webgui` çalıştırın.
+2. **Yerel örneği yükle** düğmesine basın. Portal kendi bilgisayarınızdaki `127.0.0.1` adresini ve o oturuma ait portu doldurur.
+3. **Testi başlat** ile iki sanal kullanıcıyı 10 saniye çalıştırın. **Raporu aç** ile sonuçları inceleyin.
+
+Üstteki ekran görüntüsünü yeniden oluşturmak için örnek adresi üç satır halinde `demo.txt` dosyasına yazın. Her satırda `/demo` yolunun sonuna sırasıyla `?item=1`, `?item=2` ve `?item=3` ekleyin. **URL listesi yükle** ile dosyayı seçin. **Özel profil** alanına `2:1,2:3,2:5,2:2,2:4,2:6,2:2,3:1` yazın. Her çift, aşamanın saniye cinsinden süresini ve sanal kullanıcı sayısını belirler.
 
 ### Postman collection ile yük testi
 
@@ -121,17 +230,26 @@ Hazır config'ler için [examples/](examples/) dizinine ve [examples/README.md](
 
 | Seçenek | Kısa | Açıklama |
 |--------|------|----------|
-| **--collection** | **-c** | Postman Collection v2.1 JSON yolu (yük testinde -m kullanılmıyorsa zorunlu; stres testinde hedef Postman ise zorunlu) |
+| **--collection** | **-c** | Postman Collection v2.1 JSON |
+| **--jmeter** | **-j** | JMeter JMX |
 | **--config** | **-f** | YAML config yolu (yük testinde isteğe bağlı: atlanıp --users, --duration vb. kullanılabilir; stres testinde zorunlu) |
 | **--output** | **-o** | Rapor çıktı yolu (dosya veya dizin). Varsayılan: `report.html` (yük) veya `stress_report.html` (stres) |
 | **--env** | **-e** | Collection ortam değişkeni: `KEY=VALUE`. Tekrarlanabilir. Environment dosyasını geçersiz kılar. Yalnızca `-c` ile |
 | **--environment** | **-E** | Postman Environment JSON yolu. `-c` ile kullanılır; `-e` dosya değerlerini geçersiz kılar |
-| **--manual-url** | **-m** | Manuel hedef URL: yalnızca bu URL'ye karşı çalıştır (Postman yok). `-f` ve `-o` ile kullanın |
-| **--stress** | **-s** | Stres testi modunu çalıştır. `-f` stress config'e işaret etmeli; hedef `-c` veya `-m` ile |
-| **--smoke-test** | | 5 kullanıcı, bir iterasyonluk doğrulama testi (collection/ortam kontrolü) |
+| **--webgui** | | Yerel web portalını açar. Tek başına kullanın. |
+| **--url**, **--manual-url** | **-m** | Tek bir HTTP veya HTTPS adresi |
+| **--url-file** | | Her satırda bir URL bulunan UTF-8 dosyası |
+| **--method**, **--header**, **--query**, **--body** | | HTTP isteğini düzenle. Varsayılan yöntem GET. |
+| **--auth**, **--secret-env** | | Kimlik doğrulama türü ve gizli değeri içeren ortam değişkeni |
+| **--data-file** | | Her turda bir CSV satırı veya JSON nesnesi kullan |
+| **--expect-status**, **--expect-text**, **--expect-json** | | Yanıtı doğrula |
+| **--notify** | | Bildirim kanalları, örneğin `slack,email` |
+| **--stress** | **-s** | Stres testi için `-f` ile YAML dosyasını belirt |
+| **--smoke-test** | | Postman veya JMeter planını beş kullanıcıyla bir tur doğrula |
 | **--no-live** | | Canlı Rich panelini kapatır (headless; CI/Docker için uygun) |
 | **--junit** | | JUnit XML raporunu da PATH'e yazar (CI: Jenkins, GitLab vb.) |
 | **--json** | | JSON raporunu da PATH'e yazar (makine okunabilir metrikler) |
+| **--fail-on-error** | | Başarısız yük veya stres kontrolünde raporları yazdıktan sonra 2 koduyla çık |
 | **--version** | **-v** | Sürümü gösterir ve çıkar |
 
 **Config geçersiz kılmaları** (`-f` YAML'daki değerleri verildiğinde geçersiz kılar):
@@ -141,7 +259,7 @@ Hazır config'ler için [examples/](examples/) dizinine ve [examples/README.md](
 | **--users** | Sanal kullanıcı sayısı |
 | **--duration** | Test süresi (saniye) |
 | **--ramp-up** | Ramp-up süresi (saniye) |
-| **--scenario** | `constant`, `gradual` veya `spike` |
+| **--scenario** | `constant`, `gradual`, `spike`, `step`, `wave`, `soak`, `recovery`, `rps`, `custom` |
 | **--think-time** | İstekler arası bekleme (ms) |
 | **--iterations** | Kullanıcı başına döngü (0 = süreye göre) |
 | **--spike-users**, **--spike-duration** | Spike senaryosunda ek kullanıcı ve süre |
@@ -187,7 +305,7 @@ deli -c "/home/user/Downloads/My API.postman_collection.json" -f config.yaml -o 
 deli -c examples/sample_collection.json -f examples/config_smoke.yaml -o report_smoke.html --no-live
 ```
 
-**Raporda kontrol edilecekler:** Test Kararı (SLA varsa geçti/kaldı), zaman içinde TPS, P95/P99 gecikme, endpoint tablosu (en yavaş rotalar üstte), SLA ihlal listesi.
+**Raporda kontrol edilecekler:** Test Kararı (SLA varsa geçti/kaldı), zaman içinde TPS, P95/P99 gecikme, endpoint tablosu (P95 sütununa tıklayarak en yavaş rotaları bulun), SLA ihlal listesi.
 
 ---
 
@@ -421,7 +539,7 @@ deli -m https://api.example.com/v1/users -f config.yaml -o report_manual.html
 deli -m https://httpbin.org/get -f config.yaml -o report.html --no-live
 ```
 
-`-m` kullanıldığında `-c` ve `-e` yok sayılır; yalnızca verilen URL test edilir.
+Her çalışmada `-m`, `--url-file`, `-c` veya `-j` seçeneklerinden birini kullanın.
 
 ---
 
@@ -689,7 +807,7 @@ Her seçenek ve config anahtarının ne anlama geldiği, neden kullanılacağı 
 | **--output** (-o) | HTML raporunun (ve isteğe bağlı JUnit/JSON) yazılacağı yer. | Sonuçları saklamak veya CI için. Varsayılan: `report.html` (yük) veya `stress_report.html` (stres). | Yol bir dizinse, rapor dosyası o dizin içinde varsayılan adla oluşturulur. |
 | **--env** (-e) | Collection değişkeni geçersiz kılma: `KEY=VALUE`. Tekrarlanabilir. | Collection'ı düzenlemeden farklı ortamlara (örn. `base_url`) yönlendirmek. Yalnızca `-c` ile. | `-e` içindeki gizliler işlem listelerinde görünebilir; hassas veri için ortam dosyaları tercih edin. |
 | **--environment** (-E) | Postman Environment JSON dosya yolu. | Çok sayıda `{{variable}}` içeren collection'larda ortamı tek dosyadan yüklemek. | `-c` ile birlikte kullanılır; `-e` dosyadaki değerleri geçersiz kılar. |
-| **--manual-url** (-m) | Tek hedef URL; Postman yok. | Tek endpoint için hızlı test. `-f` ve `-o` ile kullanın. | `-m` kullanıldığında `-c` ve `-e` yok sayılır. **Yalnızca test yetkiniz olan URL'lerde kullanın.** |
+| **--url**, **--manual-url** (-m) | Tek hedef URL | GET yük veya stres testi | `-c` ve `-j` ile birlikte kullanılamaz. |
 | **--stress** (-s) | Stres testi modunu aç (SLA ihlaline kadar fazlı ramp). | Kırılma noktası ve maksimum sürdürülebilir yükü bulmak. `-f` stress config'e işaret etmeli; hedef `-c` veya `-m` ile. | Stres testleri yüksek yük üretir; yetkilendirmeden emin olun. |
 | **--smoke-test** | 5 kullanıcı, bir iterasyonluk doğrulama testi. | Collection/ortam değişikliği sonrası hızlı bağlantı kontrolü; ağır testten önce. | Tam yük testi değildir; yalnızca temel doğrulama için. |
 | **--no-live** | Canlı Rich panelini kapat. | TTY olmayan CI, Docker veya script ortamları. | TTY yoksa saniyede bir satır metrik yazılır. |
@@ -704,7 +822,7 @@ Her seçenek ve config anahtarının ne anlama geldiği, neden kullanılacağı 
 | **--users** | Sanal (eşzamanlı) kullanıcı sayısı. | YAML düzenlemeden hızlı değişiklik. | **Çok yüksek değerler hedefi veya kendi makinenizi aşırı yükleyebilir; yalnızca yetkili hedeflerde kullanın.** |
 | **--duration** | Test süresi (saniye). | Çalışmayı kısaltmak veya uzatmak. | Uzun süre + yüksek kullanıcı = sürekli yüksek yük; izin aldığınızdan emin olun. |
 | **--ramp-up** | Ramp-up süresi (saniye); tam kullanıcı sayısına ulaşma veya başlangıç ramp süresi. | Daha yumuşak başlangıç, soğuk başlangıç spike'ı azaltma. | Çok kısa ramp başlangıçta trafik spike'ına yol açabilir. |
-| **--scenario** | Yük deseni: `constant`, `gradual` veya `spike`. | constant = sabit; gradual = ramp sonra tut; spike = ortada ani artış. | spike anlamlı olması için --spike-users ve --spike-duration gerekir. |
+| **--scenario** | Yük deseni: `constant`, `gradual`, `spike`, `step`, `wave`, `soak`, `recovery`, `rps`, `custom`. | constant = sabit; gradual = ramp sonra tut; spike = ortada ani artış. | spike anlamlı olması için --spike-users ve --spike-duration gerekir. |
 | **--think-time** | Kullanıcı başına istekler arası gecikme (ms). | Gerçekçi "düşünme süresi" simülasyonu. | 0 = maksimum istek hızı; 0 yalnızca yetkili sistemlerde ham verim testi için kullanın. |
 | **--iterations** | 0 = süreye göre; >0 = kullanıcı başına N döngü sonra dur. | Kullanıcı başına sabit iş yükü. | >0 iken tüm kullanıcılar N döngüyü bitirince test biter (duration'tan önce olabilir). |
 | **--spike-users**, **--spike-duration** | Spike sırasında ek kullanıcı ve süre (spike senaryosu). | Flaş satış veya viral trafik simülasyonu. | Yalnızca senaryo spike iken kullanılır. |
@@ -738,11 +856,20 @@ Her seçenek ve config anahtarının ne anlama geldiği, neden kullanılacağı 
 
 ## Raporlar
 
-**Yük testi raporu:** Tek dosya HTML, tam çevrimdışı (CDN yok). Kurumsal pano: Yönetici Özeti, Test Senaryosu Özeti, KPI kartları (toplam istek, TPS, P95/P99, başarı/hata oranı), Test Kararı, performans grafikleri (TPS, ortalama/P95 gecikme, hata oranı zaman serisi), yanıt süresi dağılımı, SLA ihlalleri, endpoint performans tablosu, ham veri (açılır, >10k istekte sayfalı). Grafikler `templates/vendor/echarts.min.js` ile gömülü ECharts kullanır.
+Yerel örnekte üç URL aynı `/demo` yolunu farklı sorgularla çağırdı. Rapor bunları tek satırda topladı. Bu çalışmada 453 isteğin tamamı başarılı oldu ve P95 gecikmesi 12,06 ms ölçüldü. Bu değerler yalnızca gösterilen çalışmaya aittir.
 
-**Stres testi raporu:** Aynı tasarım; Kırılma Noktası ve Maksimum Sürdürülebilir Yük KPI'ları, Sistem Davranış Özeti (yönetici/CISO), yük vs P95/P99 ve hata oranı eğrileri, faz sonuçları tablosu.
+![Koyu temada yerel yük testi raporu, istek hızı grafiği ve başarı oranı](docs/screenshots/report-tr.png)
 
-**JUnit ve JSON raporları:** `--junit path.xml` ve/veya `--json path.json` ile CI uyumlu JUnit XML (SLA ihlalleri = başarısız test) ve makine okunabilir JSON metrikleri üretilir.
+Kurulumdan sonra proje kökünde `python examples/preview.py` çalıştırarak ağ isteği göndermeden iki örnek rapor oluşturabilirsiniz. `reports/demo/load.html` dosyasını açıp **Testleri karşılaştır** ile `reports/demo/baseline.json` dosyasını seçin. `reports/demo/stress.html` örneğinde bir eşiğin aşıldığı aşamayı inceleyebilirsiniz.
+
+HTML raporları çevrimdışı çalışır. Türkçe veya İngilizce görüntüleyebilir, koyu temaya geçebilir ve grafiklerde istek hızı, gecikme ve hata oranı arasında geçiş yapabilirsiniz. Tablo başlıklarına tıklayarak sıralayın. **Dışa aktar** menüsünden tüm filtrelenmiş satırları CSV olarak veya test özetini JSON olarak indirin. PDF için yazdırma seçeneğini kullanın.
+
+- **Yük testi** raporunda aynı yöntem ve URL yoluna ait istekler sorgu parametrelerinden bağımsız olarak gruplanır. Başarı için en az bir istek kaydedilmeli, tüm istekler başarılı olmalı ve tanımlı SLA eşikleri aşılmamalıdır. Ctrl+C ile durdurulan testlerin kısmi sonuçları işaretlenir.
+- **Stres testi** raporu, eşiği geçen ilk yük seviyesini ve eşikleri aşmadan tamamlanan en yüksek kullanıcı sayısını gösterir. Her aşamada veri olmalı ve aşamanın eşikleri karşılanmalıdır. İzin verilen hata oranı içindeki istek hataları tek başına testi başarısız kılmaz.
+- **Karşılaştırma** aynı test türünden bir özet JSON dosyasını tarayıcıda yerel olarak okur. Kartlar önceki değere göre değişimi gösterir. Hata oranı farkı yüzde puanı cinsindendir. Önceki değer sıfırsa mutlak fark kullanılır.
+- **Ham veriler** yük raporunun yanındaki `*_raw.json` dosyasındadır. İndirme bağlantısı için iki dosyayı birlikte taşıyın. Zaman grafiği ve histogram en son saklanan örneklere dayanır. Toplamlar ve uç nokta istatistikleri tüm testi kapsar. URL kullanıcı bilgisi, sorgu ve parça bölümleri kaldırılır. Paylaşmadan önce istek adlarını, yolları ve hata mesajlarını kontrol edin.
+
+`--json summary.json` ve `--junit results.xml` seçenekleri CI çıktıları üretir. `--fail-on-error` ile yük veya stres kontrolü başarısız olursa raporlar yazıldıktan sonra çıkış kodu `2` olur. Varsayılan davranış korunur. Çalıştırma hataları ve başarısız smoke testleri `1`, kesilen yük testleri `130` döndürür.
 
 **Günlük:** `DELI_LOG_LEVEL` (örn. `DEBUG`, `INFO`) ve isteğe bağlı `DELI_LOG_FORMAT=json` ile yapılandırılabilir.
 

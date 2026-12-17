@@ -8,7 +8,7 @@ PIP = $(VENV_BIN)/pip
 PYTEST = $(VENV_BIN)/pytest
 RUFF = $(VENV_BIN)/ruff
 
-.PHONY: help install install-dev test test-verbose lint format check build clean run-example venv docker-build
+.PHONY: help install install-dev test test-verbose lint format check build appimage clean run-example venv docker-build
 
 help:
 	@echo "deli — Makefile targets"
@@ -22,6 +22,7 @@ help:
 	@echo "  make format       Ruff format"
 	@echo "  make check        Lint + format check (CI-style)"
 	@echo "  make build        Build wheel and sdist"
+	@echo "  make appimage     Build a standalone Linux AppImage in dist/"
 	@echo "  make clean        Remove build artifacts and caches"
 	@echo "  make run-example  Quick load test with examples/"
 	@echo "  make docker-build Build Docker image"
@@ -55,6 +56,9 @@ check: lint
 build:
 	$(PYTHON) -m pip install build --quiet
 	$(PYTHON) -m build
+
+appimage:
+	./scripts/build-appimage.sh
 
 clean:
 	rm -rf build/

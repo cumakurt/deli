@@ -1,0 +1,169 @@
+{% macro t(en,tr) -%}<span data-tr="{{ tr }}">{{ en }}</span>{%- endmacro %}
+{% from "flags.html" import flag %}
+{% macro icon(name) -%}<svg class="icon" aria-hidden="true"><use href="#i-{{ name }}"/></svg>{%- endmacro %}
+{% macro stat(key,en,tr,value,unit,glyph,color,series='') %}
+<article class="card stat {{ color }}">
+  <div class="label"><i>{{ icon(glyph) }}</i>{{ t(en,tr) }}</div>
+  <div class="stat-body">
+    <strong>{{ value|number if value is number else value }}{% if unit %}<small>{{ unit }}</small>{% endif %}</strong>
+    {% if series %}<div class="spark" data-series="{{ series }}" aria-hidden="true"></div>{% endif %}
+  </div>
+  <div class="delta" data-key="{{ key }}" hidden></div>
+</article>
+{% endmacro %}
+{% macro row(en,tr,value,unit='') %}
+<div><dt>{{ t(en,tr) }}</dt><dd>{{ value|number if value is number else value }}{% if unit %} {{ unit }}{% endif %}</dd></div>
+{% endmacro %}
+{% set stress = data.phases is defined %}
+{% set empty = not data.total_requests %}
+{% set logo %}{% include "logo.svg" %}{% endset %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <link rel="icon" href="data:image/svg+xml,{{ logo|urlencode }}">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ data.collection_name }} · deli {{ "Stress" if stress else "Load" }} Test</title>
+  <style>{% include "dashboard.css" %}</style>
+</head>
+<body id="overview">
+{% include "icons.html" %}
+<a class="skip" href="#content">{{ t('Skip to report','Rapora geç') }}</a>
+<header>
+  <div class="wrap bar">
+    <a class="brand" href="#overview" aria-label="deli">
+      {{ logo }}deli
+    </a>
+    <nav>
+      <a href="#overview" aria-current="location">{{ icon('grid') }}{{ t('Overview','Genel bakış') }}</a>
+      <a href="#results">{{ icon('layers') }}{{ t('Phases','Aşamalar') if stress else t('Endpoints','Uç noktalar') }}</a>
+      <a href="#analysis">{{ icon('chart') }}{{ t('Analysis','Analiz') }}</a>
+      <a href="#settings">{{ icon('settings') }}{{ t('Configuration','Yapılandırma') }}</a>
+    </nav>
+    <div class="tools">
+      <button id="language" class="plain" aria-label="Türkçe / English">{{ flag('tr') }}{{ flag('en') }}<span>EN</span></button>
+      <button id="theme" class="plain" aria-label="Dark mode / Koyu tema" aria-pressed="false">{{ icon('moon') }}{{ icon('sun') }}</button>
+      <details id="export">
+        <summary class="button primary">{{ icon('download') }}{{ t('Export','Dışa aktar') }}{{ icon('chevron') }}</summary>
+        <div class="menu">
+          <button id="json">{{ icon('file') }}{{ t('Summary JSON','Özet JSON') }}</button>
+          <button id="csv">{{ icon('grid') }}{{ t('Filtered rows CSV','Filtrelenen satırlar CSV') }}</button>
+          {% if not stress %}<a href="{{ raw_file }}" download>{{ icon('layers') }}{{ t('Raw samples JSON','Ham örnekler JSON') }}</a>{% endif %}
+          <button id="print">{{ icon('print') }}{{ t('Print / Save PDF','Yazdır / PDF kaydet') }}</button>
+        </div>
+      </details>
+    </div>
+  </div>
+</header>
+<main class="wrap" id="content">
+  <div class="heading">
+    <div>
+      <div class="overline">{{ icon('pulse') }}{{ t('Stress test report','Stres testi raporu') if stress else t('Load test report','Yük testi raporu') }}</div>
+      <div class="title"><h1>{{ data.collection_name }}</h1>
+        <span class="badge {{ 'neutral' if empty else 'good' if data.passed else 'bad' }}">
+        {% if data.interrupted %}{{ icon('alert') }}{{ t('Interrupted','Kesildi') }}
+        {% elif empty %}{{ icon('info') }}{{ t('No data','Veri yok') }}
+        {% elif data.passed %}{{ icon('check') }}{{ t('Passed','Başarılı') }}
+        {% elif stress %}{{ icon('alert') }}{{ t('Threshold exceeded','Eşik aşıldı') }}
+        {% else %}{{ icon('alert') }}{{ t('Failed','Başarısız') }}{% endif %}
+        </span>
+      </div>
+      <div class="meta">
+        {% if data.start_datetime %}<span>{{ icon('calendar') }}{{ data.start_datetime|replace('T',' ')|replace('Z',' UTC') if not stress else data.start_datetime }}</span>{% endif %}
+        <span>{{ icon('timer') }}{{ (data.duration_seconds if stress else data.elapsed_seconds)|number }} s</span>
+        <span>{{ icon('users') }}{% if stress %}{{ data.phases|length }} {{ t('phases','aşama') }}{% else %}{{ data.users|number }} {{ t('virtual users','sanal kullanıcı') }}{% endif %}</span>
+        <span>{{ icon('pulse') }}{{ t(data.scenario, {'gradual':'Kademeli', 'constant':'Sabit', 'spike':'Ani yük','linear_overload':'Doğrusal artış','soak_stress':'Uzun süreli stres','spike_stress':'Ani stres'}.get(data.scenario,data.scenario)) }}</span>
+      </div>
+    </div>
+    {% if not empty %}
+    <button class="button" id="compare">{{ icon('compare') }}{{ t('Compare runs','Testleri karşılaştır') }}</button>
+    <input type="file" accept=".json,application/json" hidden id="baseline">
+    {% endif %}
+  </div>
+  <div class="notice" role="status" hidden id="comparison"><span></span><button class="plain" aria-label="Close / Kapat">{{ icon('close') }}</button></div>
+  {% if empty %}
+  <div class="notice">{{ t('No requests recorded. Check the target, duration and think time.','İstek kaydedilmedi. Hedefi, süreyi ve bekleme ayarını kontrol edin.') }}</div>
+  {% endif %}
+  {% if data.interrupted %}
+  <div class="notice">{{ t('The run ended early. This report contains partial results.','Test erken durduruldu. Bu rapor kısmi sonuçları içerir.') }}</div>
+  {% endif %}
+  <section class="stats">{% block stats %}{% endblock %}</section>
+  {% if not stress and data.retained_samples < data.total_requests %}
+    <div class="notice">{{ t('Timeline and histogram use the latest samples only. All requests count towards totals.','Zaman grafiği ve histogram son örnekleri gösterir. Toplamlara tüm istekler dahildir.') }} {{ data.retained_samples|number }} / {{ data.total_requests|number }}</div>
+  {% endif %}
+  <section class="charts">
+    <article class="card plot">
+      <div class="card-head">
+        <h2>{{ t('Performance by load','Yüke göre performans') if stress else t('Performance over time','Zamana göre performans') }}</h2>
+        <div class="segments">
+          <button data-metric="tps" aria-pressed="true">{{ t('Throughput','İstek hızı') }}</button>
+          <button data-metric="latency" aria-pressed="false">{{ t('Latency','Gecikme') }}</button>
+          <button data-metric="errors" aria-pressed="false">{{ t('Errors','Hatalar') }}</button>
+        </div>
+      </div>
+      <div class="legend" id="legend"></div>
+      <div class="chart" id="trend" role="img" aria-label="Performance / Performans"></div>
+    </article>
+    <article class="card outcome">
+      <h2>{{ t('Request outcomes','İstek sonuçları') }}</h2>
+      <div class="ring-wrap">
+        <div id="ring" aria-hidden="true"></div>
+        <div class="ring-center"><strong>{{ ((100 * data.successful_requests / data.total_requests)|number ~ '%') if not empty else '—' }}</strong>{{ t('Success rate','Başarı oranı') }}</div>
+      </div>
+      <div class="breakdown">
+        <div><i class="dot teal"></i>{{ t('Successful','Başarılı') }}<b>{{ data.successful_requests|number }}</b></div>
+        <div><i class="dot coral"></i>{{ t('Failed','Başarısız') }}<b>{{ data.failed_requests|number }}</b></div>
+      </div>
+    </article>
+  </section>
+  <section class="card results" id="results">
+    <div class="card-head">
+      <h2>{{ t('Phase results','Aşama sonuçları') if stress else t('Endpoint performance','Uç nokta performansı') }}<small id="count">{{ (data.phases if stress else data.endpoints)|length }}</small></h2>
+      <div class="filters">
+        <label class="search">{{ icon('search') }}<input type="search" id="search" aria-label="Search / Ara"></label>
+        <select id="filter" aria-label="Filter / Filtre"></select>
+        <button class="button" id="table-csv">{{ icon('download') }}CSV</button>
+      </div>
+    </div>
+    <div class="scroll" tabindex="0">
+      <table><thead><tr>{% block columns %}{% endblock %}</tr></thead>
+        <tbody>{% block rows %}{% endblock %}</tbody>
+      </table>
+    </div>
+    <p id="no-results" hidden>{{ t('No matching results','Eşleşen sonuç yok') }}</p>
+    <div class="pages" hidden><span aria-live="polite"></span><button class="button" id="prev">{{ t('Previous','Önceki') }}</button><button class="button" id="next">{{ t('Next','Sonraki') }}</button></div>
+  </section>
+  <section id="analysis" class="pair">{% block analysis %}{% endblock %}</section>
+  <section class="pair">
+    <article class="card">
+      <h2>{{ t('Performance findings','Performans bulguları') }}</h2>
+      {% for finding in data.findings %}<p>{{ t(finding.en,finding.tr) }}</p>{% endfor %}
+    </article>
+  </section>
+  <section id="settings" class="pair">
+    <article class="card">
+      <h2>{{ t('Test configuration','Test yapılandırması') }}</h2>
+      <dl>{{ row('Scenario','Senaryo',data.scenario) }}
+      {% if data.stages %}{{ row('Stages','Aşamalar',data.stages) }}{% endif %}
+      {% if data.rps %}{{ row('Target RPS','Hedef RPS',data.rps) }}{% endif %}{% block settings %}{% endblock %}</dl>
+    </article>
+    <article class="card">
+      <h2>{{ t('Run details','Test ayrıntıları') }}</h2>
+      <dl>
+        {{ row('Started','Başlangıç',data.start_datetime or '—') }}
+        {{ row('Finished','Bitiş',data.end_datetime or '—') }}
+        {{ row('Report created','Rapor oluşturuldu',generated_at) }}
+        {{ row('Runtime','Çalışma ortamı','deli ' ~ version ~ ' · Python ' ~ python_version) }}
+        {% if not stress %}
+          <div><dt>{{ t('Retained samples','Saklanan örnekler') }}</dt><dd><a href="{{ raw_file }}" download>{{ data.retained_samples|number }} · JSON {{ icon('download') }}</a></dd></div>
+        {% endif %}
+      </dl>
+    </article>
+  </section>
+  <footer><a href="{{ github }}">deli v{{ version }}</a><a href="{{ linkedin }}">{{ author }}</a><a href="mailto:{{ email }}">{{ email }}</a></footer>
+</main>
+<script id="report-data" type="application/json">{{ payload|safe }}</script>
+{{ echarts_script|safe }}
+<script>{% include "dashboard.js" %}</script>
+</body>
+</html>

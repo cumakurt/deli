@@ -6,10 +6,9 @@ import json
 from pathlib import Path
 from typing import Any
 
-from jinja2 import Environment, PackageLoader, select_autoescape
-
+from .integrations import enrich
 from .models import StressConfig, StressTestResult
-from .report import _get_echarts_script
+from .report import render_report
 
 
 def _serialize(obj: Any) -> str:
@@ -23,65 +22,19 @@ def generate_stress_report(
     config: StressConfig,
 ) -> None:
     """Generate stress test HTML report with ECharts."""
-    phases = result.phases
-    phase_users = [p.users for p in phases]
-    phase_labels = [str(p.users) for p in phases]
-    phase_p95 = [p.p95_ms for p in phases]
-    phase_p99 = [p.p99_ms for p in phases]
-    phase_error_rate = [p.error_rate_pct for p in phases]
-    phase_tps = [p.tps for p in phases]
-    phase_timeout_rate = [p.timeout_rate_pct for p in phases]
-
-    # Phase table rows
-    phase_rows = [
+    summary = _stress_summary(result, config)
+    timeline = [
         {
-            "phase": p.phase + 1,
-            "users": p.users,
-            "duration_s": p.duration_seconds,
-            "total": p.total_requests,
+            "x": p.users,
             "tps": p.tps,
-            "p95_ms": p.p95_ms,
-            "p99_ms": p.p99_ms,
-            "error_pct": p.error_rate_pct,
-            "timeout_pct": p.timeout_rate_pct,
-            "threshold_exceeded": p.threshold_exceeded,
-            "exceeded_reason": p.exceeded_reason or "",
+            "p95": p.p95_ms,
+            "p99": p.p99_ms,
+            "errors": p.error_rate_pct,
+            "timeouts": p.timeout_rate_pct,
         }
-        for p in phases
+        for p in result.phases
     ]
-
-    env = Environment(
-        loader=PackageLoader("deli", "templates"),
-        autoescape=select_autoescape(["html", "xml"]),
-    )
-    template = env.get_template("stress_report.html")
-    html = template.render(
-        collection_name=result.collection_name,
-        scenario=result.scenario,
-        start_datetime=result.start_datetime,
-        end_datetime=result.end_datetime,
-        max_sustainable_load_users=result.max_sustainable_load_users,
-        breaking_point_users=result.breaking_point_users,
-        first_error_at_users=result.first_error_at_users,
-        nonlinear_latency_at_users=result.nonlinear_latency_at_users,
-        recovery_seconds=result.recovery_seconds,
-        sla_p95_ms=config.sla_p95_ms,
-        sla_p99_ms=config.sla_p99_ms,
-        sla_error_rate_pct=config.sla_error_rate_pct,
-        phase_labels=_serialize(phase_labels),
-        phase_users=_serialize(phase_users),
-        phase_p95=_serialize(phase_p95),
-        phase_p99=_serialize(phase_p99),
-        phase_error_rate=_serialize(phase_error_rate),
-        phase_tps=_serialize(phase_tps),
-        phase_timeout_rate=_serialize(phase_timeout_rate),
-        phase_rows=phase_rows,
-        echarts_script=_get_echarts_script(),
-    )
-
-    out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(html, encoding="utf-8")
+    render_report(Path(output_path), summary, config, timeline)
 
 
 def _phase_payload(result: StressTestResult) -> list[dict[str, Any]]:
@@ -114,7 +67,19 @@ def generate_stress_json_report(
     config: StressConfig,
 ) -> None:
     """Write machine-readable stress report with phase metrics and capacity findings."""
-    payload: dict[str, Any] = {
+    payload = _stress_summary(result, config)
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(_serialize(payload), encoding="utf-8")
+
+
+def _stress_summary(result: StressTestResult, config: StressConfig) -> dict[str, Any]:
+    summary = {
+        "total_requests": sum(p.total_requests for p in result.phases),
+        "successful_requests": sum(p.successful_requests for p in result.phases),
+        "failed_requests": sum(p.failed_requests for p in result.phases),
+        "duration_seconds": sum(p.duration_seconds for p in result.phases),
+        "peak_tps": max((p.tps for p in result.phases), default=0),
         "collection_name": result.collection_name,
         "scenario": result.scenario,
         "start_datetime": result.start_datetime,
@@ -130,12 +95,10 @@ def generate_stress_json_report(
             "error_rate_pct": config.sla_error_rate_pct,
             "timeout_rate_pct": config.sla_timeout_rate_pct,
         },
-        "passed": all(not p.threshold_exceeded for p in result.phases),
+        "passed": result.passed,
         "phases": _phase_payload(result),
     }
-    out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(_serialize(payload), encoding="utf-8")
+    return enrich(summary)
 
 
 def generate_stress_junit_report(
@@ -147,7 +110,7 @@ def generate_stress_junit_report(
     import xml.etree.ElementTree as ET
     from xml.dom import minidom
 
-    failed_phases = [p for p in result.phases if p.threshold_exceeded]
+    failed_phases = [p for p in result.phases if p.threshold_exceeded or not p.total_requests]
     failure_count = len(failed_phases) if result.phases else 1
     testsuite = ET.Element(
         "testsuite",
@@ -178,7 +141,7 @@ def generate_stress_junit_report(
                 classname=f"deli.stress.{result.collection_name}",
                 time=f"{p.duration_seconds:.3f}",
             )
-            if p.threshold_exceeded:
+            if p.threshold_exceeded or not p.total_requests:
                 failure = ET.SubElement(
                     testcase,
                     "failure",

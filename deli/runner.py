@@ -6,7 +6,7 @@ import asyncio
 import signal
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -16,6 +16,7 @@ from rich.live import Live
 from .config import load_config
 from .dashboard import create_live_panel
 from .exceptions import DeliRunnerError
+from .http_options import data_columns
 from .jmeter import (
     load_jmx,
 )
@@ -32,6 +33,7 @@ from .postman import (
     produced_runtime_variables,
     unresolved_variables_in_requests,
 )
+from .progress import observe
 from .report import generate_json_report, generate_junit_report, generate_report
 from .scenarios import run_scenario
 
@@ -42,9 +44,6 @@ logger = get_logger("runner")
 
 # Speed-first: fast consumer drain, minimal post-run delay, low live refresh.
 CONSUMER_POLL_SEC = 0.1
-DRAIN_SLEEP_SEC = 0.1
-DRAIN_ITERATIONS = 3
-POST_SCENARIO_SLEEP_SEC = 0.05
 LIVE_REFRESH_PER_SEC = 1
 # When stdout is not a TTY (e.g. Docker without -it), refresh interval for streaming fallback
 STREAMING_FALLBACK_INTERVAL_SEC = 1.0
@@ -53,18 +52,14 @@ END_DEADLINE_BUFFER_SEC = 5
 # Result queue maximum size
 RESULT_QUEUE_MAXSIZE = 50_000
 
-# Global flag for graceful shutdown
-_shutdown_requested = False
 
-
-def _setup_signal_handlers() -> dict[int, Any]:
-    """Setup handlers for SIGINT/SIGTERM to allow graceful shutdown."""
-    global _shutdown_requested
+def _setup_signal_handlers(stop: asyncio.Event) -> dict[int, Any]:
+    """Notify the scenario loop even in headless mode."""
+    loop = asyncio.get_running_loop()
     previous_handlers: dict[int, Any] = {}
 
     def _signal_handler(signum: int, frame: Any) -> None:
-        global _shutdown_requested
-        _shutdown_requested = True
+        loop.call_soon_threadsafe(stop.set)
         logger.info("Shutdown signal received (signal %d), finishing current requests...", signum)
 
     try:
@@ -100,18 +95,15 @@ async def _run_streaming_fallback(
     end_deadline: float,
 ) -> None:
     """Print one line per interval when not a TTY (Docker, CI) so output streams in real time."""
-    global _shutdown_requested
 
     # Use cached aggregate directly to minimize overhead in logging loop
     cache_ttl = 0.3
 
-    while (
-        not scenario_task.done() and time.perf_counter() < end_deadline and not _shutdown_requested
-    ):
+    while not scenario_task.done() and time.perf_counter() < end_deadline:
         elapsed = time.perf_counter() - start_time if start_time else 0
         remaining = max(0, config.duration_seconds - elapsed)
         agg = collector.get_cached_aggregate(cache_ttl_sec=cache_ttl)
-        total = len(collector.results)
+        total = collector.total_added
         tps = agg.tps if agg else 0.0
         err = agg.error_rate_pct if agg else 0.0
         remaining_str = (
@@ -123,7 +115,7 @@ async def _run_streaming_fallback(
         sys.stdout.write(line)
         sys.stdout.flush()
 
-        await asyncio.sleep(STREAMING_FALLBACK_INTERVAL_SEC)
+        await asyncio.wait({scenario_task}, timeout=STREAMING_FALLBACK_INTERVAL_SEC)
 
 
 async def _run_with_requests(
@@ -136,9 +128,11 @@ async def _run_with_requests(
     json_path: str | Path | None = None,
     http2: bool = True,
 ) -> AggregateMetrics:
-    previous_signal_handlers = _setup_signal_handlers()
+    stop = asyncio.Event()
+    previous_signal_handlers = _setup_signal_handlers(stop)
     try:
-        return await _run_with_requests_impl(
+        agg = await _run_with_requests_impl(
+            stop=stop,
             requests=requests,
             config=config,
             report_path=report_path,
@@ -148,11 +142,15 @@ async def _run_with_requests(
             json_path=json_path,
             http2=http2,
         )
+        if stop.is_set():
+            raise KeyboardInterrupt
+        return agg
     finally:
         _restore_signal_handlers(previous_signal_handlers)
 
 
 async def _run_with_requests_impl(
+    stop: asyncio.Event,
     requests: list[ParsedRequest],
     config: RunConfig,
     report_path: Path,
@@ -174,8 +172,6 @@ async def _run_with_requests_impl(
     Raises:
         DeliRunnerError: If no requests are provided
     """
-    global _shutdown_requested
-    _shutdown_requested = False
 
     if not requests:
         raise DeliRunnerError("No requests to run")
@@ -189,7 +185,9 @@ async def _run_with_requests_impl(
         config.scenario.value,
     )
     result_queue: asyncio.Queue = asyncio.Queue(maxsize=RESULT_QUEUE_MAXSIZE)
-    collector = MetricsCollector(max_results=DEFAULT_MAX_RESULTS)
+    start_time = time.perf_counter()
+    collector = MetricsCollector(max_results=DEFAULT_MAX_RESULTS, start_time=start_time)
+    finish_progress = observe(collector)
     producer_done = asyncio.Event()
 
     async def consume():
@@ -241,15 +239,9 @@ async def _run_with_requests_impl(
 
     consumer_task = asyncio.create_task(consume())
     console = Console()
-    start_time: float = 0.0
-    end_time: float = 0.0
-
-    async def run_scenario_and_capture_times():
-        nonlocal start_time, end_time
-        start_time = time.perf_counter()
-        _, end_time = await run_scenario(config, requests, result_queue, http2=http2)
-
-    scenario_task = asyncio.create_task(run_scenario_and_capture_times())
+    scenario_task = asyncio.create_task(
+        run_scenario(config, requests, result_queue, http2=http2, shutdown=stop)
+    )
 
     if live:
         end_deadline = time.perf_counter() + config.duration_seconds + END_DEADLINE_BUFFER_SEC
@@ -259,11 +251,7 @@ async def _run_with_requests_impl(
                 console=console,
                 refresh_per_second=LIVE_REFRESH_PER_SEC,
             ) as live_ctx:
-                while (
-                    not scenario_task.done()
-                    and time.perf_counter() < end_deadline
-                    and not _shutdown_requested
-                ):
+                while not scenario_task.done() and time.perf_counter() < end_deadline:
                     live_ctx.update(create_live_panel(collector, config, start_time))
                     await asyncio.sleep(CONSUMER_POLL_SEC)
                 live_ctx.update(create_live_panel(collector, config, start_time))
@@ -275,44 +263,17 @@ async def _run_with_requests_impl(
                 scenario_task,
                 end_deadline,
             )
-    await scenario_task
-    collector.set_end_time(end_time)
-
-    await asyncio.sleep(POST_SCENARIO_SLEEP_SEC)
-
-    def drain_queue() -> None:
-        while True:
-            try:
-                item = result_queue.get_nowait()
-                if item is not None:
-                    collector.add(item)
-            except asyncio.QueueEmpty:
-                break
-
-    drain_queue()
-    for _ in range(DRAIN_ITERATIONS):
-        # Allow time for delayed packets
-        await asyncio.sleep(DRAIN_SLEEP_SEC)
-        drain_queue()
-
-    # Manual finish time if needed
-    final_end_time = time.perf_counter()
-    if collector._end_time is None:
-        collector.set_end_time(final_end_time)
-
-    # Let consumer finish processing after workers have stopped and the queue is empty.
-    producer_done.set()
     try:
-        await asyncio.wait_for(consumer_task, timeout=30.0)
-    except (asyncio.CancelledError, asyncio.TimeoutError):
-        consumer_task.cancel()
-        try:
-            await consumer_task
-        except asyncio.CancelledError:
-            pass
-    drain_queue()
-
-    test_end_dt = datetime.now(timezone.utc)
+        _, end_time = await scenario_task
+        test_end_dt = test_start_dt + timedelta(seconds=end_time - start_time)
+    finally:
+        # All producers have finished. Wake the consumer and flush its FIFO once.
+        producer_done.set()
+        if not result_queue.full():
+            result_queue.put_nowait(None)
+        await consumer_task
+    collector.set_end_time(end_time, interrupted=stop.is_set())
+    finish_progress()
     agg = collector.full_aggregate()
     logger.info(
         "Load test finished: total_requests=%s, tps=%.1f, error_rate_pct=%.2f",
@@ -351,7 +312,24 @@ async def _run_with_requests_impl(
         if live:
             console.print(f"[dim]JSON report:[/dim] {json_path}")
     if live:
-        console.print(f"[green]Report written to[/green] {report_path}")
+        if stop.is_set():
+            console.print("[yellow]Interrupted · partial results[/yellow]")
+        elif not agg.total_requests:
+            console.print("[yellow]No requests recorded[/yellow]")
+        else:
+            violations = collector.sla_violations(config)
+            status = (
+                "[red]Failed[/red]"
+                if violations or agg.failed_requests
+                else "[green]Passed[/green]"
+            )
+            console.print(
+                f"{status}  ·  {agg.total_requests:,} requests  ·  {agg.tps:,.1f} TPS"
+                f"  ·  P95 {agg.p95_ms:.2f} ms  ·  {agg.failed_requests:,} failed"
+            )
+            for reason in violations:
+                console.print(reason, style="red", markup=False)
+        console.print("Report written to", str(report_path), markup=False)
     return agg
 
 
@@ -375,7 +353,7 @@ async def run_test(
     junit_path: str | Path | None = None,
     json_path: str | Path | None = None,
     config_override: RunConfig | None = None,
-) -> None:
+) -> AggregateMetrics:
     """Load Postman collection and config, run scenario, metrics, report. Postman flow only."""
     if config_override is not None:
         config = config_override
@@ -396,7 +374,7 @@ async def run_test(
 
     report_path_resolved = _resolve_report_path(report_path)
     collection_name = Path(collection_path).stem
-    await _run_with_requests(
+    return await _run_with_requests(
         requests=requests,
         config=config,
         report_path=report_path_resolved,
@@ -416,7 +394,7 @@ async def run_jmeter_test(
     junit_path: str | Path | None = None,
     json_path: str | Path | None = None,
     config_override: RunConfig | None = None,
-) -> None:
+) -> AggregateMetrics:
     """Load JMeter JMX HTTP samplers and run the configured scenario."""
     if config_override is not None:
         config = config_override
@@ -432,7 +410,7 @@ async def run_jmeter_test(
 
     report_path_resolved = _resolve_report_path(report_path)
     collection_name = Path(jmeter_path).stem
-    await _run_with_requests(
+    return await _run_with_requests(
         requests=requests,
         config=config,
         report_path=report_path_resolved,
@@ -521,7 +499,7 @@ def _load_requests_for_test_mode(
 
     unresolved = unresolved_variables_in_requests(
         requests,
-        ignore_variables=produced_runtime_variables(requests),
+        ignore_variables=produced_runtime_variables(requests) | data_columns(),
     )
     if unresolved:
         _print_unresolved_variables(console, unresolved)
@@ -602,6 +580,12 @@ def _load_jmeter_requests_for_test_mode(
         raise DeliRunnerError("No HTTP samplers found in JMeter JMX file")
 
     unresolved = unresolved_jmeter_variables_in_requests(requests)
+    if columns := data_columns():
+        unresolved = {
+            key: sorted(set(names) - columns)
+            for key, names in unresolved.items()
+            if set(names) - columns
+        }
     if unresolved:
         _print_unresolved_variables(console, unresolved)
         message = "Some JMeter variables could not be resolved"
@@ -662,16 +646,16 @@ async def run_jmeter_test_mode(
 
 
 async def run_manual_test(
-    manual_url: str,
+    manual_url: str | list[str],
     report_path: str | Path,
     config_path: str | Path | None = None,
     live: bool = True,
     junit_path: str | Path | None = None,
     json_path: str | Path | None = None,
     config_override: RunConfig | None = None,
-) -> None:
+) -> AggregateMetrics:
     """
-    Load test a single URL. No Postman, no collection.
+    Load test a URL or an ordered list of URLs.
     Uses manual module only; same engine/scenarios/report pipeline.
     """
     from .manual import build_manual_requests, manual_report_name
@@ -688,7 +672,7 @@ async def run_manual_test(
     report_path_resolved = _resolve_report_path(report_path)
     collection_name = manual_report_name(manual_url)
 
-    await _run_with_requests(
+    return await _run_with_requests(
         requests=requests,
         config=config,
         report_path=report_path_resolved,

@@ -96,9 +96,7 @@ def test_execute_request_applies_post_response_runtime_assignments() -> None:
         method="POST",
         url="https://example.com/token",
         base_env={},
-        post_response_assignments=[
-            PostResponseAssignment("access_token", "jsonData.access_token")
-        ],
+        post_response_assignments=[PostResponseAssignment("access_token", "jsonData.access_token")],
     )
     runtime_env: dict[str, str] = {}
     mock_response = MagicMock()

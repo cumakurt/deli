@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+
+# The worker also runs this interpreter via sys.executable, from the caller's cwd.
+unset PYTHONHOME PYTHONPATH PYTHONUSERBASE VIRTUAL_ENV
+export PYTHONNOUSERSITE=1 PYTHONSAFEPATH=1 PYTHONDONTWRITEBYTECODE=1
+export DELI_WORKSPACE="${DELI_WORKSPACE:-${XDG_DATA_HOME:-$HOME/.local/share}/deli/webgui}"
+
+if [ "$#" -eq 0 ]; then
+    set -- --webgui
+fi
+exec "${APPDIR:-${0%/*}}/usr/bin/python3" -IB -m deli "$@"

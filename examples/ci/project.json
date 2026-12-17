@@ -1,0 +1,13 @@
+{
+  "source": "url",
+  "mode": "load",
+  "url": "http://127.0.0.1:8080/health",
+  "method": "GET",
+  "users": "2",
+  "duration": "10",
+  "scenario": "rps",
+  "rps": "4",
+  "expect-status": "200",
+  "sla-p95": "500",
+  "fail": "on"
+}

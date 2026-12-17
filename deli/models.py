@@ -16,6 +16,12 @@ from typing import Any
 class LoadScenario(str, Enum):
     """Load pattern during test."""
 
+    STEP = "step"
+    WAVE = "wave"
+    SOAK = "soak"
+    RECOVERY = "recovery"
+    RPS = "rps"
+    CUSTOM = "custom"
     GRADUAL = "gradual"  # Ramp-up then sustain
     CONSTANT = "constant"  # Fixed concurrent users
     SPIKE = "spike"  # Sudden spike then drop
@@ -168,6 +174,10 @@ class RunConfig:
     sla_p95_ms: float | None = None
     sla_p99_ms: float | None = None
     sla_error_rate_pct: float | None = None
+    rps: float = 0
+    stages: str = ""
+    step_seconds: float = 10
+    step_users: int = 1
 
 
 @dataclass(slots=True)
@@ -271,3 +281,9 @@ class StressTestResult:
     end_datetime: str
     collection_name: str
     scenario: str
+
+    @property
+    def passed(self) -> bool:
+        return bool(self.phases) and all(
+            p.total_requests > 0 and not p.threshold_exceeded for p in self.phases
+        )

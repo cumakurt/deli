@@ -17,16 +17,19 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, AsyncIterator
 
 import httpx
 
+from .http_options import options
 from .models import ParsedRequest, RequestResult
 from .postman import (
     apply_post_response_assignments,
     build_runtime_env,
     render_runtime_request,
 )
+from .progress import active_count
 
 if TYPE_CHECKING:
     pass
@@ -41,6 +44,34 @@ DEFAULT_TIMEOUT_SEC = 30.0
 EMPTY_REQUESTS_SLEEP_SEC = 0.1
 # Nanoseconds to milliseconds conversion
 NS_TO_MS = 1_000_000
+
+
+class Pacer:
+    """Reserve start times across all workers, never accumulate unused credits."""
+
+    def __init__(self, rate):
+        self.interval = 1 / rate
+        self.next = time.monotonic()
+        self.lock = asyncio.Lock()
+
+    async def wait(self, stop):
+        async with self.lock:
+            if stop.is_set():
+                return False
+            delay = self.next - time.monotonic()
+            if delay > 0:
+                try:
+                    await asyncio.wait_for(stop.wait(), delay)
+                    return False
+                except TimeoutError:
+                    pass
+            if stop.is_set():
+                return False
+            self.next = time.monotonic() + self.interval
+            return True
+
+
+pacing: ContextVar[Pacer | None] = ContextVar("pacing", default=None)
 
 
 def _get_body_bytes(req: ParsedRequest) -> bytes | None:
@@ -85,30 +116,41 @@ async def execute_request(
         await asyncio.sleep(think_time_ms / 1000.0)
 
     # Static requests use cached headers/body; Postman runtime requests render per worker.
-    url, headers, body_bytes = _prepare_request_payload(req, runtime_env)
+    url = req.url
 
     # perf_counter_ns is faster than perf_counter (no float conversion)
+    http = options.get()
     start_ns = time.perf_counter_ns()
     try:
+        url, headers, body_bytes = _prepare_request_payload(req, runtime_env)
+        if http:
+            if http.rows and http.args.jmeter_path:
+                url, headers, body_bytes = http.render_jmeter(url, headers, body_bytes, runtime_env)
+            url = http.url(url, runtime_env, req.url)
+            headers = await http.authorize(headers)
+        start_ns = time.perf_counter_ns()
         r = await client.request(
             req.method,
             url,
             headers=headers,
             content=body_bytes,
         )
-        if runtime_env is not None:
+        if runtime_env is not None and req.post_response_assignments:
             apply_post_response_assignments(req, r.text, runtime_env)
         elapsed_ms = (time.perf_counter_ns() - start_ns) / NS_TO_MS
-        success = 200 <= r.status_code < 400
+        error = http.check(r) if http else None
+        success = error is None and (
+            http is not None and http.status is not None or 200 <= r.status_code < 400
+        )
         return RequestResult(
             request_name=req.name,
             folder_path=req.folder_path,
             method=req.method,
-            url=url,
+            url=req.url if http and http.rows else url,
             status_code=r.status_code,
             response_time_ms=elapsed_ms,
             success=success,
-            error=None,
+            error=error,
             timestamp=start_ns / 1_000_000_000,  # Convert to seconds
         )
     except Exception as e:  # noqa: BLE001
@@ -117,11 +159,17 @@ async def execute_request(
             request_name=req.name,
             folder_path=req.folder_path,
             method=req.method,
-            url=url,
+            url=req.url if http and http.rows else url,
             status_code=None,
             response_time_ms=elapsed_ms,
             success=False,
-            error=str(e),
+            error=(
+                type(e).__name__
+                if isinstance(e, httpx.TimeoutException)
+                or http
+                and (http.rows or http.args.auth != "none")
+                else str(e) or type(e).__name__
+            ),
             timestamp=start_ns / 1_000_000_000,
         )
 
@@ -155,8 +203,16 @@ async def run_worker(
     cycle = 0
     num_requests = len(requests)
     runtime_env = build_runtime_env(requests)
+    http = options.get()
+    rows = http.rows if http else None
+    if rows and requests and runtime_env is None:
+        runtime_env = dict(requests[0].base_env or {})
 
     # Local references for faster access in hot loop
+    pacer = pacing.get()
+    active = active_count.get()
+    if active is not None:
+        active[0] += 1
     is_set = stop_event.is_set
     queue_put = result_queue.put
     queue_put_nowait = result_queue.put_nowait
@@ -169,18 +225,31 @@ async def run_worker(
                 continue
 
             req = requests[idx]
+            if rows and idx == 0:
+                runtime_env.update(next(rows))
+            # Do not send another request once the test ends during think time.
+            if think_time_ms > 0:
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=think_time_ms / 1000)
+                    break
+                except TimeoutError:
+                    pass
 
+            if pacer and not await pacer.wait(stop_event):
+                break
             if semaphore is not None:
                 async with semaphore:
+                    if is_set():
+                        break
                     if runtime_env is None:
-                        result = await execute_request(client, req, think_time_ms)
+                        result = await execute_request(client, req, 0)
                     else:
-                        result = await execute_request(client, req, think_time_ms, runtime_env)
+                        result = await execute_request(client, req, 0, runtime_env)
             else:
                 if runtime_env is None:
-                    result = await execute_request(client, req, think_time_ms)
+                    result = await execute_request(client, req, 0)
                 else:
-                    result = await execute_request(client, req, think_time_ms, runtime_env)
+                    result = await execute_request(client, req, 0, runtime_env)
 
             # Use put_nowait when possible for lower latency
             if not queue_full():
@@ -197,6 +266,8 @@ async def run_worker(
     except asyncio.CancelledError:
         pass
     finally:
+        if active is not None:
+            active[0] -= 1
         await queue_put(None)
 
 

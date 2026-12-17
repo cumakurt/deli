@@ -1,0 +1,25 @@
+# Copy to .github/workflows/ after configuring a test service in this job.
+name: deli performance check
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  performance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install .
+      # Start your test service on localhost:8080 before running the project.
+      - run: deli workspace save health examples/ci/project.json
+      - run: deli workspace run health
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: deli-reports
+          path: |
+            reports/webgui/*/report.html
+            reports/webgui/*/report.json
+            reports/webgui/*/report.xml

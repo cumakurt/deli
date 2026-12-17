@@ -437,10 +437,7 @@ def render_runtime_request(
 ) -> tuple[str, dict[str, str], bytes | None]:
     """Render URL, headers, and body against the current runtime environment."""
     url = resolve_vars(req.url_template, runtime_env)
-    headers = {
-        key: resolve_vars(value, runtime_env)
-        for key, value in req.header_templates.items()
-    }
+    headers = {key: resolve_vars(value, runtime_env) for key, value in req.header_templates.items()}
     body = _parse_body(req.body_spec, runtime_env, headers)
     if body is None and req.body is not None:
         body = resolve_vars(req.body, runtime_env)
@@ -477,11 +474,7 @@ def apply_post_response_assignments(
 
 
 def produced_runtime_variables(requests: list[ParsedRequest]) -> set[str]:
-    return {
-        assignment.variable
-        for req in requests
-        for assignment in req.post_response_assignments
-    }
+    return {assignment.variable for req in requests for assignment in req.post_response_assignments}
 
 
 def order_requests_for_runtime_dependencies(

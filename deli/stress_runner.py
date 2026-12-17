@@ -16,7 +16,7 @@ from pathlib import Path
 from .engine import create_client, run_worker
 from .exceptions import DeliRunnerError
 from .logging_config import get_logger
-from .metrics import MetricsCollector, compute_aggregate
+from .metrics import MetricsCollector, _is_timeout_failure, compute_aggregate
 from .models import (
     AggregateMetrics,
     ParsedRequest,
@@ -26,6 +26,7 @@ from .models import (
     StressScenario,
     StressTestResult,
 )
+from .progress import observe
 
 logger = get_logger("stress_runner")
 
@@ -33,8 +34,6 @@ logger = get_logger("stress_runner")
 PHASE_RESULT_QUEUE_MAXSIZE = 20_000
 PHASE_COLLECTOR_MAX_RESULTS = 50_000
 PHASE_CONSUMER_POLL_SEC = 0.1
-PHASE_DRAIN_SLEEP_SEC = 0.2
-PHASE_DRAIN_ITERATIONS = 3
 # Worker limits
 MAX_IN_FLIGHT_MULTIPLIER = 2
 MIN_IN_FLIGHT_LIMIT = 50
@@ -45,11 +44,7 @@ NONLINEAR_SLOPE_THRESHOLD = 2.0  # Slope must be >2x previous to detect non-line
 
 
 def _timeout_count(results: list[RequestResult]) -> int:
-    return sum(
-        1
-        for r in results
-        if not r.success and (r.status_code is None or "timeout" in (r.error or "").lower())
-    )
+    return sum(_is_timeout_failure(r) for r in results)
 
 
 async def _run_phase_collector(
@@ -74,10 +69,7 @@ async def _run_phase_collector(
         return MetricsCollector(max_results=PHASE_COLLECTOR_MAX_RESULTS), now, now
 
     result_queue: asyncio.Queue = asyncio.Queue(maxsize=PHASE_RESULT_QUEUE_MAXSIZE)
-    collector = MetricsCollector(max_results=PHASE_COLLECTOR_MAX_RESULTS)
     stop_event = asyncio.Event()
-    start_ts = time.perf_counter()
-    end_ts = start_ts + duration_seconds
     max_in_flight = min(
         MAX_IN_FLIGHT_LIMIT, max(num_users * MAX_IN_FLIGHT_MULTIPLIER, MIN_IN_FLIGHT_LIMIT)
     )
@@ -139,9 +131,11 @@ async def _run_phase_collector(
                     collector_add_batch(batch)
                 break
 
-    consumer_task = asyncio.create_task(consume())
-
     async with await create_client(http2=True, timeout=DEFAULT_HTTP_TIMEOUT) as client:
+        start_ts = time.perf_counter()
+        collector = MetricsCollector(max_results=PHASE_COLLECTOR_MAX_RESULTS, start_time=start_ts)
+        finish_progress = observe(collector)
+        consumer_task = asyncio.create_task(consume())
         workers = [
             asyncio.create_task(
                 run_worker(
@@ -160,7 +154,7 @@ async def _run_phase_collector(
         stop_event.set()
         await asyncio.gather(*workers)
 
-    collector.set_end_time(end_ts)
+    end_ts = time.perf_counter()
     try:
         await asyncio.wait_for(consumer_task, timeout=15.0)
     except (asyncio.CancelledError, asyncio.TimeoutError):
@@ -170,22 +164,8 @@ async def _run_phase_collector(
         except asyncio.CancelledError:
             pass
 
-    def drain():
-        batch = []
-        while True:
-            try:
-                item = result_queue.get_nowait()
-                if item is not None:
-                    batch.append(item)
-            except asyncio.QueueEmpty:
-                break
-        if batch:
-            collector.add_batch(batch)
-
-    for _ in range(PHASE_DRAIN_ITERATIONS):
-        await asyncio.sleep(PHASE_DRAIN_SLEEP_SEC)
-        drain()
-
+    collector.set_end_time(end_ts)
+    finish_progress()
     return collector, start_ts, end_ts
 
 
@@ -219,7 +199,10 @@ def _phase_result_from_aggregate(
 
     exceeded = False
     reason = ""
-    if agg.p95_ms > config.sla_p95_ms:
+    if not total:
+        exceeded = True
+        reason = "No requests recorded"
+    elif agg.p95_ms > config.sla_p95_ms:
         exceeded = True
         reason = f"P95 {agg.p95_ms:.1f}ms > SLA {config.sla_p95_ms}ms"
     elif agg.p99_ms > config.sla_p99_ms:
@@ -283,12 +266,13 @@ def _phase_metrics_from_collector(
     config: StressConfig,
 ) -> StressPhaseResult:
     """Build StressPhaseResult from full streaming collector metrics."""
+    agg = collector.full_aggregate()
     return _phase_result_from_aggregate(
-        agg=collector.full_aggregate(),
+        agg=agg,
         timeout_count=collector.timeout_count,
         phase=phase,
         users=users,
-        duration_seconds=duration_seconds,
+        duration_seconds=round(agg.total_duration_ms / 1000, 4) or duration_seconds,
         config=config,
     )
 
@@ -318,7 +302,7 @@ def _detect_nonlinear_latency(phases: list[StressPhaseResult]) -> int:
 
 def _first_error_users(phases: list[StressPhaseResult]) -> int:
     for p in phases:
-        if p.error_rate_pct > 0:
+        if p.failed_requests > 0:
             return p.users
     return 0
 
@@ -348,7 +332,7 @@ async def run_stress_test(
     console = Console()
     test_start_dt = datetime.now(timezone.utc)
     phases: list[StressPhaseResult] = []
-    max_sustainable = config.initial_users
+    max_sustainable = 0
     breaking_point_users = 0
     current_users = config.initial_users
 
@@ -411,12 +395,11 @@ async def run_stress_test(
 
         if pr.threshold_exceeded:
             breaking_point_users = current_users
-            max_sustainable = max(0, current_users - config.step_users) if phase_idx > 0 else 0
             if live:
                 console.print(f"[red]Threshold exceeded[/red]: {pr.exceeded_reason}. Stopping.")
             break
 
-        max_sustainable = current_users
+        max_sustainable = max(max_sustainable, current_users)
         phase_idx += 1
         current_users += config.step_users
 
@@ -462,6 +445,11 @@ async def run_stress_test(
         result.breaking_point_users,
     )
     if live:
-        console.print(f"[green]Report written to[/green] {out}")
+        status = "[green]Passed[/green]" if result.passed else "[red]Failed[/red]"
+        console.print(
+            f"{status}  ·  {len(phases)} phases  ·  sustainable users {max_sustainable}"
+            f"  ·  breaking point {breaking_point_users or '—'}"
+        )
+        console.print("Report written to", str(out), markup=False)
 
     return result
