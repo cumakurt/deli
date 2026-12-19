@@ -148,3 +148,86 @@ def test_main_rejects_multiple_targets(tmp_path: Path) -> None:
         code = main()
 
     assert code == 1
+
+
+@pytest.mark.parametrize(
+    ("target", "runner"),
+    [
+        (["-m", "https://example.test"], "run_manual_test"),
+        (["-j", "plan.jmx"], "run_jmeter_test"),
+        (["-c", "collection.json"], "run_test"),
+    ],
+)
+def test_load_overrides_and_reports_are_consistent(tmp_path: Path, target, runner) -> None:
+    config = tmp_path / "load.yaml"
+    config.write_text(
+        "users: 7\nramp_up_seconds: 5\niterations: 4\nthink_time_ms: 50\nsla_p95_ms: 25\n"
+    )
+    argv = [
+        "deli",
+        *target,
+        "-f",
+        str(config),
+        "--duration",
+        "15",
+        "--ramp-up",
+        "0",
+        "--iterations",
+        "0",
+        "--think-time",
+        "0",
+        "--scenario",
+        "spike",
+        "--spike-users",
+        "2",
+        "--spike-duration",
+        "3",
+        "--sla-error-rate",
+        "0",
+        "--no-live",
+        "--json",
+        "run.json",
+        "--junit",
+        "run.xml",
+    ]
+    with (
+        patch.object(sys, "argv", argv),
+        patch(f"deli.cli.{runner}") as run,
+        patch("deli.cli.load_jmx_run_config") as load_jmx_config,
+    ):
+        assert main() == 0
+
+    load_jmx_config.assert_not_called()
+    kwargs = run.await_args.kwargs
+    merged = kwargs["config_override"]
+    assert merged.users == 7 and merged.sla_p95_ms == 25
+    assert merged.duration_seconds == 15
+    assert merged.ramp_up_seconds == merged.iterations == merged.think_time_ms == 0
+    assert merged.sla_error_rate_pct == 0
+    assert merged.scenario.value == "spike"
+    assert merged.spike_users == 2 and merged.spike_duration_seconds == 3
+    assert kwargs["live"] is False
+    assert kwargs["json_path"] == "run.json" and kwargs["junit_path"] == "run.xml"
+
+
+def test_load_uses_jmx_defaults_with_explicit_overrides(tmp_path: Path) -> None:
+    jmx = tmp_path / "plan.jmx"
+    jmx.write_text(
+        "<jmeterTestPlan><ThreadGroup>"
+        '<stringProp name="ThreadGroup.num_threads">${N}</stringProp>'
+        '<stringProp name="ThreadGroup.ramp_time">2</stringProp>'
+        "</ThreadGroup></jmeterTestPlan>"
+    )
+    argv = ["deli", "-j", str(jmx), "-e", "N=3", "--duration", "15"]
+    with patch.object(sys, "argv", argv), patch("deli.cli.run_jmeter_test") as run:
+        assert main() == 0
+
+    config = run.await_args.kwargs["config_override"]
+    assert (config.users, config.ramp_up_seconds, config.duration_seconds) == (3, 2, 15)
+
+
+def test_load_rejects_invalid_override_before_execution() -> None:
+    argv = ["deli", "-m", "https://example.test", "--users", "0"]
+    with patch.object(sys, "argv", argv), patch("deli.cli.run_manual_test") as run:
+        assert main() == 1
+    run.assert_not_called()

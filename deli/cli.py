@@ -13,19 +13,20 @@ import asyncio
 import csv
 import gc
 import sys
+from dataclasses import fields, replace
 from pathlib import Path
-from typing import Any, Coroutine
+from typing import Any, Coroutine, TypedDict
 
 from . import __version__
 from .config import load_config, validate_run_config
-from .exceptions import DeliCollectionError, DeliConfigError, DeliError, DeliRunnerError
+from .exceptions import DeliError, DeliRunnerError
 from .http_options import HttpOptions, add_http_flags, options
 from .integrations import Session, session
-from .jmeter import load_jmx_run_config
+from .jmeter import load_jmx, load_jmx_run_config
 from .logging_config import get_logger
 from .manual import build_manual_requests, manual_report_name, parse_url_list
 from .metrics import sla_violations
-from .models import AggregateMetrics, LoadScenario, RunConfig
+from .models import LoadScenario, RunConfig
 from .postman import load_collection, order_requests_for_runtime_dependencies
 from .report import RAW_DATA_JSON_SUFFIX
 from .runner import (
@@ -122,95 +123,52 @@ def _normalize_environment_args(
     return env_args, environment_path
 
 
-# Defaults when running without -f (config file)
-DEFAULT_USERS = 10
-DEFAULT_DURATION_SECONDS = 60.0
-DEFAULT_RAMP_UP_SECONDS = 0.0
-DEFAULT_ITERATIONS = 0
-DEFAULT_THINK_TIME_MS = 0.0
 DEFAULT_LOAD_REPORT = "report.html"
 DEFAULT_STRESS_REPORT = "stress_report.html"
 DEFAULT_TEST_REPORT = "test_report.html"
 
 
-def _build_config_from_args(args: argparse.Namespace) -> RunConfig:
-    """Build RunConfig from CLI args only (no config file). Uses defaults for omitted values."""
-    scenario = LoadScenario(args.scenario) if args.scenario is not None else LoadScenario.CONSTANT
-    config = RunConfig(
-        rps=args.rps if args.rps is not None else 0,
-        stages=args.stages if args.stages is not None else "",
-        step_seconds=args.step_seconds if args.step_seconds is not None else 10,
-        step_users=args.step_users if args.step_users is not None else 1,
-        users=args.users if args.users is not None else DEFAULT_USERS,
-        ramp_up_seconds=args.ramp_up if args.ramp_up is not None else DEFAULT_RAMP_UP_SECONDS,
-        duration_seconds=args.duration if args.duration is not None else DEFAULT_DURATION_SECONDS,
-        iterations=args.iterations if args.iterations is not None else DEFAULT_ITERATIONS,
-        think_time_ms=args.think_time_ms
-        if args.think_time_ms is not None
-        else DEFAULT_THINK_TIME_MS,
-        scenario=scenario,
-        spike_users=args.spike_users if args.spike_users is not None else 0,
-        spike_duration_seconds=args.spike_duration if args.spike_duration is not None else 0.0,
-        sla_p95_ms=args.sla_p95_ms,
-        sla_p99_ms=args.sla_p99_ms,
-        sla_error_rate_pct=args.sla_error_rate_pct,
-    )
+class _ReportOptions(TypedDict):
+    report_path: str
+    live: bool
+    junit_path: str | None
+    json_path: str | None
+
+
+def _build_load_config(
+    args: argparse.Namespace,
+    config_path: Path | None,
+    env_override: dict[str, str] | None,
+) -> RunConfig:
+    """Apply explicit CLI values to the YAML, JMX or built-in defaults, in that order."""
+    if config_path is not None:
+        base = load_config(config_path)
+    elif args.jmeter_path:
+        base = load_jmx_run_config(Path(args.jmeter_path), env_override=env_override)
+    else:
+        base = RunConfig(
+            users=10,
+            ramp_up_seconds=0.0,
+            duration_seconds=60.0,
+            iterations=0,
+            think_time_ms=0.0,
+            scenario=LoadScenario.CONSTANT,
+        )
+
+    # Load flags use the corresponding RunConfig field as their argparse destination.
+    overrides = {
+        field.name: value
+        for field in fields(RunConfig)
+        if (value := getattr(args, field.name, None)) is not None
+    }
+    if args.scenario is not None:
+        overrides["scenario"] = LoadScenario(args.scenario)
+    config = replace(base, **overrides)
     validate_run_config(config)
     return config
 
 
-def _build_config_with_overrides(config_path: Path, args: argparse.Namespace) -> RunConfig:
-    """Load the file once, including when no flags override it."""
-    base = load_config(config_path)
-    return _apply_overrides(base, args)
-
-
-def _build_jmeter_config_with_overrides(
-    jmeter_path: Path,
-    args: argparse.Namespace,
-    env_override: dict[str, str] | None,
-) -> RunConfig:
-    """Load ThreadGroup settings from JMX and apply CLI load overrides."""
-    base = load_jmx_run_config(jmeter_path, env_override=env_override)
-    return _apply_overrides(base, args)
-
-
-def _apply_overrides(base: RunConfig, args: argparse.Namespace) -> RunConfig:
-    scenario = base.scenario
-    if args.scenario is not None:
-        scenario = LoadScenario(args.scenario)
-    merged = RunConfig(
-        rps=args.rps if args.rps is not None else base.rps,
-        stages=args.stages if args.stages is not None else base.stages,
-        step_seconds=args.step_seconds if args.step_seconds is not None else base.step_seconds,
-        step_users=args.step_users if args.step_users is not None else base.step_users,
-        users=args.users if args.users is not None else base.users,
-        ramp_up_seconds=args.ramp_up if args.ramp_up is not None else base.ramp_up_seconds,
-        duration_seconds=args.duration if args.duration is not None else base.duration_seconds,
-        iterations=args.iterations if args.iterations is not None else base.iterations,
-        think_time_ms=args.think_time_ms if args.think_time_ms is not None else base.think_time_ms,
-        scenario=scenario,
-        spike_users=args.spike_users if args.spike_users is not None else base.spike_users,
-        spike_duration_seconds=(
-            args.spike_duration if args.spike_duration is not None else base.spike_duration_seconds
-        ),
-        sla_p95_ms=args.sla_p95_ms if args.sla_p95_ms is not None else base.sla_p95_ms,
-        sla_p99_ms=args.sla_p99_ms if args.sla_p99_ms is not None else base.sla_p99_ms,
-        sla_error_rate_pct=(
-            args.sla_error_rate_pct
-            if args.sla_error_rate_pct is not None
-            else base.sla_error_rate_pct
-        ),
-    )
-    validate_run_config(merged)
-    return merged
-
-
-def main() -> int:
-    if sys.argv[1:2] == ["workspace"]:
-        from .workspace_cli import workspace_main
-
-        return workspace_main(sys.argv[2:])
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="deli",
         epilog="deli workspace --help · projects, schedules, reports and integrations",
@@ -313,6 +271,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--duration",
+        dest="duration_seconds",
         type=float,
         default=None,
         metavar="SEC",
@@ -323,7 +282,7 @@ def main() -> int:
         type=float,
         default=None,
         metavar="SEC",
-        dest="ramp_up",
+        dest="ramp_up_seconds",
         help="Override config: ramp-up time in seconds",
     )
     parser.add_argument(
@@ -359,7 +318,7 @@ def main() -> int:
         type=float,
         default=None,
         metavar="SEC",
-        dest="spike_duration",
+        dest="spike_duration_seconds",
         help="Override config: spike duration in seconds (spike scenario)",
     )
     parser.add_argument(
@@ -401,6 +360,15 @@ def main() -> int:
     parser.add_argument("--stages", help="Custom seconds:users pairs, e.g. 10:1,30:5,10:1")
     parser.add_argument("--notify", help="Comma-separated channels: slack,teams,email")
     add_http_flags(parser)
+    return parser
+
+
+def main() -> int:
+    if sys.argv[1:2] == ["workspace"]:
+        from .workspace_cli import workspace_main
+
+        return workspace_main(sys.argv[2:])
+    parser = _build_parser()
     args = parser.parse_args()
     if args.webgui:
         if len(sys.argv) != 2:
@@ -423,36 +391,35 @@ def main() -> int:
     session_token = session.set(integrations)
     try:
         return _execute(args)
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        return 130
+    except DeliError as exc:
+        print(f"Error: {exc.message}", file=sys.stderr)
+        return 1
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except Exception:
+        logger.exception("Unexpected error")
+        print("Error: An unexpected error occurred. Check logs for details.", file=sys.stderr)
+        return 1
     finally:
         options.reset(token)
         session.reset(session_token)
         integrations.close()
 
 
-def _execute(args: argparse.Namespace) -> int:
-    config_path = Path(args.config) if args.config else None
-    environment_path = Path(args.environment_path) if args.environment_path else None
-    try:
-        env_args, environment_path = _normalize_environment_args(args.env, environment_path)
-    except ValueError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        return 1
-    args.env = env_args
-    output_path = args.output or (
-        DEFAULT_TEST_REPORT
-        if args.test_mode
-        else DEFAULT_STRESS_REPORT
-        if args.stress
-        else DEFAULT_LOAD_REPORT
-    )
-
+def _validate_output_paths(
+    args: argparse.Namespace, output_path: str, environment_path: Path | None
+) -> None:
     # Validate resolved output names before running any HTTP requests.
     html = _resolve_report_path(output_path)
     outputs = [html] + [Path(v) for v in (args.json_path, args.junit_path) if v]
     if not args.stress:
         outputs.append(html.with_name(html.stem + RAW_DATA_JSON_SUFFIX))
     inputs = [
-        config_path,
+        args.config,
         environment_path,
         args.collection,
         args.jmeter_path,
@@ -461,238 +428,139 @@ def _execute(args: argparse.Namespace) -> int:
     ]
     paths = {path.resolve() for path in outputs}
     if len(paths) != len(outputs) or any(v and Path(v).resolve() in paths for v in inputs):
-        print(
-            "Error: report outputs must use distinct paths separate from input files",
-            file=sys.stderr,
-        )
-        return 1
+        raise ValueError("report outputs must use distinct paths separate from input files")
 
-    target_count = sum(bool(v) for v in (args.collection, args.jmeter_path, args.manual_url))
-    if target_count > 1:
-        print(
-            "Error: use only one target: -c/--collection, -j/--jmeter, or -m/--manual-url",
-            file=sys.stderr,
-        )
-        return 1
 
+def _execute(args: argparse.Namespace) -> int:
+    config_path = Path(args.config) if args.config else None
+    environment_path = Path(args.environment_path) if args.environment_path else None
+    env_args, environment_path = _normalize_environment_args(args.env, environment_path)
+    env_override = _parse_env_args(env_args) or None
+
+    targets = sum(bool(v) for v in (args.collection, args.jmeter_path, args.manual_url))
+    if targets > 1:
+        raise ValueError("use only one target: -c/--collection, -j/--jmeter, or -m/--manual-url")
     if environment_path is not None and not args.collection:
-        print("Error: --environment requires -c/--collection", file=sys.stderr)
-        return 1
-
+        raise ValueError("--environment requires -c/--collection")
     if args.test_mode and args.stress:
-        print("Error: --test-mode cannot be combined with --stress", file=sys.stderr)
-        return 1
+        raise ValueError("--test-mode cannot be combined with --stress")
 
-    def handle_error(e: BaseException) -> int:
-        if isinstance(e, DeliError):
-            print(f"Error: {e.message}", file=sys.stderr)
-            return 1
-        if isinstance(e, (FileNotFoundError, ValueError)):
-            print(f"Error: {e}", file=sys.stderr)
-            return 1
-        logger.exception("Unexpected error")
-        print("Error: An unexpected error occurred. Check logs for details.", file=sys.stderr)
-        return 1
+    default_report = DEFAULT_LOAD_REPORT
+    if args.test_mode:
+        default_report = DEFAULT_TEST_REPORT
+    elif args.stress:
+        default_report = DEFAULT_STRESS_REPORT
+    reports = _ReportOptions(
+        report_path=args.output or default_report,
+        live=not args.no_live,
+        junit_path=args.junit_path,
+        json_path=args.json_path,
+    )
+    _validate_output_paths(args, reports["report_path"], environment_path)
 
     if args.test_mode:
-        if not args.collection and not args.jmeter_path:
-            print("Error: --test-mode requires -c/--collection or -j/--jmeter", file=sys.stderr)
-            return 1
-        try:
-            env_override = _parse_env_args(args.env)
-            if args.jmeter_path:
-                _run_async(
-                    run_jmeter_test_mode(
-                        jmeter_path=Path(args.jmeter_path),
-                        report_path=output_path,
-                        env_override=env_override or None,
-                        live=not args.no_live,
-                        junit_path=getattr(args, "junit_path", None),
-                        json_path=getattr(args, "json_path", None),
-                    )
-                )
-            else:
-                _run_async(
-                    run_postman_test_mode(
-                        collection_path=Path(args.collection),
-                        report_path=output_path,
-                        env_override=env_override or None,
-                        environment_path=environment_path,
-                        live=not args.no_live,
-                        junit_path=getattr(args, "junit_path", None),
-                        json_path=getattr(args, "json_path", None),
-                    )
-                )
-        except KeyboardInterrupt:
-            print("\nInterrupted.", file=sys.stderr)
-            return 130
-        except (DeliCollectionError, DeliRunnerError) as e:
-            return handle_error(e)
-        except Exception as e:
-            return handle_error(e)
+        if args.jmeter_path:
+            check = run_jmeter_test_mode(
+                jmeter_path=Path(args.jmeter_path), env_override=env_override, **reports
+            )
+        elif args.collection:
+            check = run_postman_test_mode(
+                collection_path=Path(args.collection),
+                env_override=env_override,
+                environment_path=environment_path,
+                **reports,
+            )
+        else:
+            raise ValueError("--test-mode requires -c/--collection or -j/--jmeter")
+        _run_async(check)
         return 0
 
-    # Stress test mode: -s with -f (stress config), target via -c or -m
     if args.stress:
         if config_path is None:
-            print("Error: stress mode requires -f/--config (stress config YAML)", file=sys.stderr)
-            return 1
-        try:
-            stress_config = load_stress_config(config_path)
-        except (DeliConfigError, FileNotFoundError) as e:
-            return handle_error(e)
-        if args.manual_url:
-            try:
-                requests = build_manual_requests(args.manual_url)
-            except DeliRunnerError as e:
-                return handle_error(e)
-            collection_name = manual_report_name(args.manual_url)
-        elif args.collection:
-            collection = Path(args.collection)
-            try:
-                env_override = _parse_env_args(args.env)
-                requests = load_collection(
-                    collection,
-                    env_override=env_override or None,
-                    environment_path=environment_path,
-                )
-                requests = order_requests_for_runtime_dependencies(requests)
-            except DeliCollectionError as e:
-                return handle_error(e)
-            collection_name = collection.stem
-        elif args.jmeter_path:
-            jmeter_path = Path(args.jmeter_path)
-            try:
-                from .jmeter import load_jmx
+            raise ValueError("stress mode requires -f/--config (stress config YAML)")
+        return _run_stress(args, config_path, env_override, environment_path, reports)
 
-                env_override = _parse_env_args(args.env)
-                requests = load_jmx(jmeter_path, env_override=env_override or None)
-            except DeliCollectionError as e:
-                return handle_error(e)
-            collection_name = jmeter_path.stem
-        else:
-            print(
-                "Error: stress mode requires -c/--collection, -j/--jmeter, or -m/--manual-url for target",
-                file=sys.stderr,
-            )
-            return 1
-        if not requests:
-            print("Error: no requests to run for stress test", file=sys.stderr)
-            return 1
-        try:
-            result = _run_async(
-                run_stress_test(
-                    requests=requests,
-                    config=stress_config,
-                    collection_name=collection_name,
-                    report_path=output_path,
-                    live=not args.no_live,
-                    junit_path=getattr(args, "junit_path", None),
-                    json_path=getattr(args, "json_path", None),
-                )
-            )
-        except KeyboardInterrupt:
-            print("\nInterrupted.", file=sys.stderr)
-            return 130
-        except (DeliError, DeliRunnerError) as e:
-            return handle_error(e)
-        except Exception as e:
-            return handle_error(e)
-        if args.fail_on_error and not result.passed:
-            print("Stress check failed. See the report for details.", file=sys.stderr)
-            return 2
-        return 0
+    if not targets:
+        raise ValueError("-c/--collection or -j/--jmeter required when not using -m/--manual-url")
+    return _run_load(args, config_path, env_override, environment_path, reports)
 
-    def load_exit_code(agg: AggregateMetrics, config: RunConfig) -> int:
-        if not args.fail_on_error:
-            return 0
-        if not agg.total_requests or agg.failed_requests or sla_violations(agg, config):
-            print("Load check failed. See the report for details.", file=sys.stderr)
-            return 2
-        return 0
 
+def _run_stress(
+    args: argparse.Namespace,
+    config_path: Path,
+    env_override: dict[str, str] | None,
+    environment_path: Path | None,
+    reports: _ReportOptions,
+) -> int:
+    config = load_stress_config(config_path)
     if args.manual_url:
-        try:
-            if config_path is None:
-                config_override = _build_config_from_args(args)
-            else:
-                config_override = _build_config_with_overrides(config_path, args)
-            result = _run_async(
-                run_manual_test(
-                    manual_url=args.manual_url,
-                    report_path=output_path,
-                    config_path=config_path,
-                    live=not args.no_live,
-                    junit_path=getattr(args, "junit_path", None),
-                    json_path=getattr(args, "json_path", None),
-                    config_override=config_override,
-                )
-            )
-        except (DeliConfigError, FileNotFoundError) as e:
-            return handle_error(e)
-        except KeyboardInterrupt:
-            print("\nInterrupted.", file=sys.stderr)
-            return 130
-        except (DeliConfigError, DeliRunnerError) as e:
-            return handle_error(e)
-        except Exception as e:
-            return handle_error(e)
-        return load_exit_code(result, config_override)
-
-    # File target mode: Postman (-c) or JMeter (-j) required when not using -m.
-    if not args.collection and not args.jmeter_path:
-        print(
-            "Error: -c/--collection or -j/--jmeter required when not using -m/--manual-url",
-            file=sys.stderr,
+        requests = build_manual_requests(args.manual_url)
+        collection_name = manual_report_name(args.manual_url)
+    elif args.collection:
+        collection = Path(args.collection)
+        requests = load_collection(
+            collection, env_override=env_override, environment_path=environment_path
         )
-        return 1
-    try:
-        env_override = _parse_env_args(args.env)
-        if config_path is not None:
-            config_override = _build_config_with_overrides(config_path, args)
-        elif not args.jmeter_path:
-            config_override = _build_config_from_args(args)
-        if args.jmeter_path:
-            if config_path is None:
-                config_override = _build_jmeter_config_with_overrides(
-                    Path(args.jmeter_path),
-                    args,
-                    env_override or None,
-                )
-            result = _run_async(
-                run_jmeter_test(
-                    jmeter_path=Path(args.jmeter_path),
-                    report_path=output_path,
-                    config_path=config_path,
-                    env_override=env_override or None,
-                    live=not args.no_live,
-                    junit_path=getattr(args, "junit_path", None),
-                    json_path=getattr(args, "json_path", None),
-                    config_override=config_override,
-                )
-            )
-        else:
-            result = _run_async(
-                run_test(
-                    collection_path=Path(args.collection),
-                    report_path=output_path,
-                    config_path=config_path,
-                    env_override=env_override or None,
-                    environment_path=environment_path,
-                    live=not args.no_live,
-                    junit_path=getattr(args, "junit_path", None),
-                    json_path=getattr(args, "json_path", None),
-                    config_override=config_override,
-                )
-            )
-    except KeyboardInterrupt:
-        print("\nInterrupted.", file=sys.stderr)
-        return 130
-    except (DeliConfigError, DeliCollectionError, DeliRunnerError) as e:
-        return handle_error(e)
-    except Exception as e:
-        return handle_error(e)
-    return load_exit_code(result, config_override)
+        requests = order_requests_for_runtime_dependencies(requests)
+        collection_name = collection.stem
+    elif args.jmeter_path:
+        jmeter_path = Path(args.jmeter_path)
+        requests = load_jmx(jmeter_path, env_override=env_override)
+        collection_name = jmeter_path.stem
+    else:
+        raise ValueError(
+            "stress mode requires -c/--collection, -j/--jmeter, or -m/--manual-url for target"
+        )
+    if not requests:
+        raise ValueError("no requests to run for stress test")
+
+    result = _run_async(
+        run_stress_test(
+            requests=requests, config=config, collection_name=collection_name, **reports
+        )
+    )
+    if args.fail_on_error and not result.passed:
+        print("Stress check failed. See the report for details.", file=sys.stderr)
+        return 2
+    return 0
+
+
+def _run_load(
+    args: argparse.Namespace,
+    config_path: Path | None,
+    env_override: dict[str, str] | None,
+    environment_path: Path | None,
+    reports: _ReportOptions,
+) -> int:
+    config = _build_load_config(args, config_path, env_override)
+    if args.manual_url:
+        run = run_manual_test(
+            manual_url=args.manual_url, config_path=config_path, config_override=config, **reports
+        )
+    elif args.jmeter_path:
+        run = run_jmeter_test(
+            jmeter_path=Path(args.jmeter_path),
+            env_override=env_override,
+            config_path=config_path,
+            config_override=config,
+            **reports,
+        )
+    else:
+        run = run_test(
+            collection_path=Path(args.collection),
+            env_override=env_override,
+            environment_path=environment_path,
+            config_path=config_path,
+            config_override=config,
+            **reports,
+        )
+    agg = _run_async(run)
+    if args.fail_on_error and (
+        not agg.total_requests or agg.failed_requests or sla_violations(agg, config)
+    ):
+        print("Load check failed. See the report for details.", file=sys.stderr)
+        return 2
+    return 0
 
 
 if __name__ == "__main__":

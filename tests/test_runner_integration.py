@@ -271,3 +271,28 @@ def test_run_postman_test_mode_can_continue_after_confirmation(
 
     assert agg.total_requests == 5
     assert seen_urls == ["{{base_url}}/ping"] * 5
+
+
+@pytest.mark.parametrize("source", ["postman", "jmeter"])
+def test_verification_failure_keeps_reports(
+    source: str, sample_postman_collection_path: Path, tmp_path: Path
+) -> None:
+    report = tmp_path / "verification.html"
+    if source == "postman":
+        run = run_postman_test_mode(sample_postman_collection_path, report, live=False)
+    else:
+        plan = tmp_path / "plan.jmx"
+        plan.write_text(
+            '<jmeterTestPlan><hashTree><HTTPSamplerProxy testname="Get">'
+            '<stringProp name="HTTPSampler.domain">example.test</stringProp>'
+            "</HTTPSamplerProxy><hashTree/></hashTree></jmeterTestPlan>"
+        )
+        run = run_jmeter_test_mode(plan, report, live=False)
+
+    failure = RequestResult("Get", "", "GET", "https://example.test", 503, 10, False)
+    with (
+        patch("deli.engine.execute_request", return_value=failure),
+        pytest.raises(DeliRunnerError, match=r"5/5 requests failed \(503=5\)"),
+    ):
+        asyncio.run(run)
+    assert report.is_file()

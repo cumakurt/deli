@@ -17,8 +17,9 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import nullcontext
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, AsyncIterator
+from typing import AsyncIterator
 
 import httpx
 
@@ -30,9 +31,6 @@ from .postman import (
     render_runtime_request,
 )
 from .progress import active_count
-
-if TYPE_CHECKING:
-    pass
 
 # Tuned for throughput: high connection limits, shared client, no per-request allocation beyond result.
 DEFAULT_MAX_CONNECTIONS = 1000
@@ -46,15 +44,21 @@ EMPTY_REQUESTS_SLEEP_SEC = 0.1
 NS_TO_MS = 1_000_000
 
 
+def worker_semaphore(peak_users: int) -> asyncio.Semaphore:
+    """Allow two in-flight slots per user, bounded by the shared client limit."""
+    limit = min(DEFAULT_MAX_CONNECTIONS, max(50, 2 * peak_users))
+    return asyncio.Semaphore(limit)
+
+
 class Pacer:
     """Reserve start times across all workers, never accumulate unused credits."""
 
-    def __init__(self, rate):
+    def __init__(self, rate: float) -> None:
         self.interval = 1 / rate
         self.next = time.monotonic()
         self.lock = asyncio.Lock()
 
-    async def wait(self, stop):
+    async def wait(self, stop: asyncio.Event) -> bool:
         async with self.lock:
             if stop.is_set():
                 return False
@@ -196,7 +200,7 @@ async def run_worker(
         semaphore: Optional limit on in-flight requests (backpressure)
 
     Note:
-        Always sends None sentinel to result_queue when exiting.
+        Sends a None sentinel on normal exit. Cancellation must not block on a full queue.
         Uses put_nowait when queue has space for lower latency.
     """
     idx = 0
@@ -209,6 +213,7 @@ async def run_worker(
         runtime_env = dict(requests[0].base_env or {})
 
     # Local references for faster access in hot loop
+    guard = semaphore if semaphore is not None else nullcontext()
     pacer = pacing.get()
     active = active_count.get()
     if active is not None:
@@ -237,15 +242,9 @@ async def run_worker(
 
             if pacer and not await pacer.wait(stop_event):
                 break
-            if semaphore is not None:
-                async with semaphore:
-                    if is_set():
-                        break
-                    if runtime_env is None:
-                        result = await execute_request(client, req, 0)
-                    else:
-                        result = await execute_request(client, req, 0, runtime_env)
-            else:
+            async with guard:
+                if is_set():
+                    break
                 if runtime_env is None:
                     result = await execute_request(client, req, 0)
                 else:
@@ -263,12 +262,14 @@ async def run_worker(
                 cycle += 1
                 if iterations > 0 and cycle >= iterations:
                     break
-    except asyncio.CancelledError:
-        pass
     finally:
         if active is not None:
             active[0] -= 1
-        await queue_put(None)
+        # A cancelled worker may have lost its consumer along with the rest of the group.
+        if not queue_full():
+            queue_put_nowait(None)
+        elif not asyncio.current_task().cancelling():
+            await queue_put(None)
 
 
 async def create_client(

@@ -32,7 +32,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=7.0", "pytest-asyncio>=0.23.0", "ruff>=0.1.0"]
+dev = ["pytest>=7.0", "pytest-asyncio>=0.24.0", "ruff>=0.1.0"]
 
 [project.urls]
 Homepage = "https://github.com/cumakurt/deli"
@@ -51,3 +51,4 @@ deli = ["templates/*.html", "templates/*.svg", "templates/*.css", "templates/*.j
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"

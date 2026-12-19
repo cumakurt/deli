@@ -13,7 +13,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .engine import create_client, run_worker
+from .engine import create_client, run_worker, worker_semaphore
 from .exceptions import DeliRunnerError
 from .logging_config import get_logger
 from .metrics import MetricsCollector, _is_timeout_failure, compute_aggregate
@@ -27,18 +27,13 @@ from .models import (
     StressTestResult,
 )
 from .progress import observe
+from .result_stream import collect_metrics
 
 logger = get_logger("stress_runner")
 
 # Phase execution constants
 PHASE_RESULT_QUEUE_MAXSIZE = 20_000
 PHASE_COLLECTOR_MAX_RESULTS = 50_000
-PHASE_CONSUMER_POLL_SEC = 0.1
-# Worker limits
-MAX_IN_FLIGHT_MULTIPLIER = 2
-MIN_IN_FLIGHT_LIMIT = 50
-MAX_IN_FLIGHT_LIMIT = 1000
-DEFAULT_HTTP_TIMEOUT = 30.0
 # Latency analysis
 NONLINEAR_SLOPE_THRESHOLD = 2.0  # Slope must be >2x previous to detect non-linearity
 
@@ -68,104 +63,32 @@ async def _run_phase_collector(
         now = time.perf_counter()
         return MetricsCollector(max_results=PHASE_COLLECTOR_MAX_RESULTS), now, now
 
-    result_queue: asyncio.Queue = asyncio.Queue(maxsize=PHASE_RESULT_QUEUE_MAXSIZE)
     stop_event = asyncio.Event()
-    max_in_flight = min(
-        MAX_IN_FLIGHT_LIMIT, max(num_users * MAX_IN_FLIGHT_MULTIPLIER, MIN_IN_FLIGHT_LIMIT)
-    )
-    semaphore = asyncio.Semaphore(max_in_flight)
+    semaphore = worker_semaphore(num_users)
 
-    async def consume():
-        """Consume results in batches for efficiency."""
-        batch = []
-        sentinels_seen = 0
-        # Local refs
-        queue_get = result_queue.get
-        queue_get_nowait = result_queue.get_nowait
-        queue_empty = result_queue.empty
-        collector_add_batch = collector.add_batch
-
-        while True:
-            try:
-                # Wait with timeout for first item
-                try:
-                    item = await asyncio.wait_for(queue_get(), timeout=PHASE_CONSUMER_POLL_SEC)
-                except asyncio.TimeoutError:
-                    continue
-
-                if item is None:
-                    sentinels_seen += 1
-                    if batch:
-                        collector_add_batch(batch)
-                        batch.clear()
-                    if sentinels_seen >= num_users:
-                        break
-                    continue
-
-                batch.append(item)
-
-                # Drain rest of queue up to limit
-                for _ in range(1000):
-                    if queue_empty():
-                        break
-                    try:
-                        next_item = queue_get_nowait()
-                        if next_item is None:
-                            sentinels_seen += 1
-                            if batch:
-                                collector_add_batch(batch)
-                                batch.clear()
-                            if sentinels_seen >= num_users:
-                                return
-                            continue
-                        batch.append(next_item)
-                    except asyncio.QueueEmpty:
-                        break
-
-                if batch:
-                    collector_add_batch(batch)
-                    batch.clear()
-
-            except asyncio.CancelledError:
-                if batch:
-                    collector_add_batch(batch)
-                break
-
-    async with await create_client(http2=True, timeout=DEFAULT_HTTP_TIMEOUT) as client:
-        start_ts = time.perf_counter()
-        collector = MetricsCollector(max_results=PHASE_COLLECTOR_MAX_RESULTS, start_time=start_ts)
-        finish_progress = observe(collector)
-        consumer_task = asyncio.create_task(consume())
-        workers = [
-            asyncio.create_task(
-                run_worker(
-                    client,
-                    requests,
-                    think_time_ms,
-                    result_queue,
-                    stop_event,
-                    0,
-                    semaphore=semaphore,
-                )
-            )
-            for _ in range(num_users)
-        ]
-        await asyncio.sleep(duration_seconds)
-        stop_event.set()
-        await asyncio.gather(*workers)
-
-    end_ts = time.perf_counter()
-    try:
-        await asyncio.wait_for(consumer_task, timeout=15.0)
-    except (asyncio.CancelledError, asyncio.TimeoutError):
-        consumer_task.cancel()
-        try:
-            await consumer_task
-        except asyncio.CancelledError:
-            pass
-
-    collector.set_end_time(end_ts)
-    finish_progress()
+    client = await create_client()
+    start_ts = time.perf_counter()
+    collector = MetricsCollector(max_results=PHASE_COLLECTOR_MAX_RESULTS, start_time=start_ts)
+    with observe(collector):
+        async with collect_metrics(collector, queue_size=PHASE_RESULT_QUEUE_MAXSIZE) as queue:
+            async with client, asyncio.TaskGroup() as tasks:
+                for _ in range(num_users):
+                    tasks.create_task(
+                        run_worker(
+                            client,
+                            requests,
+                            think_time_ms,
+                            queue,
+                            stop_event,
+                            0,
+                            semaphore=semaphore,
+                        )
+                    )
+                await asyncio.sleep(duration_seconds)
+                stop_event.set()
+            # Finish timing after worker and client shutdown, before the final queue drain.
+            end_ts = time.perf_counter()
+        collector.set_end_time(end_ts)
     return collector, start_ts, end_ts
 
 

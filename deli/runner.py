@@ -35,6 +35,7 @@ from .postman import (
 )
 from .progress import observe
 from .report import generate_json_report, generate_junit_report, generate_report
+from .result_stream import collect_metrics
 from .scenarios import run_scenario
 
 if TYPE_CHECKING:
@@ -42,8 +43,8 @@ if TYPE_CHECKING:
 
 logger = get_logger("runner")
 
-# Speed-first: fast consumer drain, minimal post-run delay, low live refresh.
-CONSUMER_POLL_SEC = 0.1
+# Refresh the terminal until the scenario ends.
+LIVE_POLL_SEC = 0.1
 LIVE_REFRESH_PER_SEC = 1
 # When stdout is not a TTY (e.g. Docker without -it), refresh interval for streaming fallback
 STREAMING_FALLBACK_INTERVAL_SEC = 1.0
@@ -118,6 +119,34 @@ async def _run_streaming_fallback(
         await asyncio.wait({scenario_task}, timeout=STREAMING_FALLBACK_INTERVAL_SEC)
 
 
+async def _show_live_progress(
+    collector: MetricsCollector,
+    config: RunConfig,
+    start_time: float,
+    scenario_task: asyncio.Task,
+    console: Console,
+) -> None:
+    end_deadline = time.perf_counter() + config.duration_seconds + END_DEADLINE_BUFFER_SEC
+    if _stdout_is_tty():
+        with Live(
+            create_live_panel(collector, config, start_time),
+            console=console,
+            refresh_per_second=LIVE_REFRESH_PER_SEC,
+        ) as live_ctx:
+            while not scenario_task.done() and time.perf_counter() < end_deadline:
+                live_ctx.update(create_live_panel(collector, config, start_time))
+                await asyncio.sleep(LIVE_POLL_SEC)
+            live_ctx.update(create_live_panel(collector, config, start_time))
+    else:
+        await _run_streaming_fallback(
+            collector,
+            config,
+            start_time,
+            scenario_task,
+            end_deadline,
+        )
+
+
 async def _run_with_requests(
     requests: list[ParsedRequest],
     config: RunConfig,
@@ -184,96 +213,22 @@ async def _run_with_requests_impl(
         config.duration_seconds,
         config.scenario.value,
     )
-    result_queue: asyncio.Queue = asyncio.Queue(maxsize=RESULT_QUEUE_MAXSIZE)
     start_time = time.perf_counter()
     collector = MetricsCollector(max_results=DEFAULT_MAX_RESULTS, start_time=start_time)
-    finish_progress = observe(collector)
-    producer_done = asyncio.Event()
-
-    async def consume():
-        """Consume results from queue in batches for efficiency."""
-        batch = []
-        # Cache local methods
-        queue_get = result_queue.get
-        queue_get_nowait = result_queue.get_nowait
-        queue_empty = result_queue.empty
-        collector_add_batch = collector.add_batch
-
-        while True:
-            try:
-                if producer_done.is_set() and queue_empty():
-                    if batch:
-                        collector_add_batch(batch)
-                    break
-
-                # Wait for at least one item
-                try:
-                    item = await asyncio.wait_for(queue_get(), timeout=CONSUMER_POLL_SEC)
-                except asyncio.TimeoutError:
-                    continue
-
-                if item is None:
-                    continue
-
-                batch.append(item)
-
-                # Drain queue up to limit without waiting
-                for _ in range(1000):
-                    if queue_empty():
-                        break
-                    try:
-                        next_item = queue_get_nowait()
-                        if next_item is None:
-                            continue
-                        batch.append(next_item)
-                    except asyncio.QueueEmpty:
-                        break
-
-                if batch:
-                    collector_add_batch(batch)
-                    batch.clear()
-            except asyncio.CancelledError:
-                if batch:
-                    collector_add_batch(batch)
-                break
-
-    consumer_task = asyncio.create_task(consume())
     console = Console()
-    scenario_task = asyncio.create_task(
-        run_scenario(config, requests, result_queue, http2=http2, shutdown=stop)
-    )
-
-    if live:
-        end_deadline = time.perf_counter() + config.duration_seconds + END_DEADLINE_BUFFER_SEC
-        if _stdout_is_tty():
-            with Live(
-                create_live_panel(collector, config, start_time),
-                console=console,
-                refresh_per_second=LIVE_REFRESH_PER_SEC,
-            ) as live_ctx:
-                while not scenario_task.done() and time.perf_counter() < end_deadline:
-                    live_ctx.update(create_live_panel(collector, config, start_time))
-                    await asyncio.sleep(CONSUMER_POLL_SEC)
-                live_ctx.update(create_live_panel(collector, config, start_time))
-        else:
-            await _run_streaming_fallback(
-                collector,
-                config,
-                start_time,
-                scenario_task,
-                end_deadline,
+    with observe(collector):
+        async with (
+            collect_metrics(collector, queue_size=RESULT_QUEUE_MAXSIZE) as queue,
+            asyncio.TaskGroup() as tasks,
+        ):
+            scenario_task = tasks.create_task(
+                run_scenario(config, requests, queue, http2=http2, shutdown=stop)
             )
-    try:
-        _, end_time = await scenario_task
-        test_end_dt = test_start_dt + timedelta(seconds=end_time - start_time)
-    finally:
-        # All producers have finished. Wake the consumer and flush its FIFO once.
-        producer_done.set()
-        if not result_queue.full():
-            result_queue.put_nowait(None)
-        await consumer_task
-    collector.set_end_time(end_time, interrupted=stop.is_set())
-    finish_progress()
+            if live:
+                await _show_live_progress(collector, config, start_time, scenario_task, console)
+        _, end_time = scenario_task.result()
+        collector.set_end_time(end_time, interrupted=stop.is_set())
+    test_end_dt = test_start_dt + timedelta(seconds=end_time - start_time)
     agg = collector.full_aggregate()
     logger.info(
         "Load test finished: total_requests=%s, tps=%.1f, error_rate_pct=%.2f",
@@ -343,6 +298,18 @@ def _resolve_report_path(report_path: str | Path) -> Path:
     return p
 
 
+def _resolve_run_config(
+    config_path: str | Path | None, config_override: RunConfig | None
+) -> RunConfig:
+    if config_override is not None:
+        return config_override
+    if config_path is not None:
+        return load_config(config_path)
+    raise DeliRunnerError(
+        "Either config path (-f) or config overrides (--users, --duration, etc.) required"
+    )
+
+
 async def run_test(
     collection_path: str | Path,
     report_path: str | Path,
@@ -355,14 +322,7 @@ async def run_test(
     config_override: RunConfig | None = None,
 ) -> AggregateMetrics:
     """Load Postman collection and config, run scenario, metrics, report. Postman flow only."""
-    if config_override is not None:
-        config = config_override
-    elif config_path is not None:
-        config = load_config(config_path)
-    else:
-        raise DeliRunnerError(
-            "Either config path (-f) or config overrides (--users, --duration, etc.) required"
-        )
+    config = _resolve_run_config(config_path, config_override)
     requests = load_collection(
         collection_path,
         env_override=env_override or None,
@@ -372,12 +332,11 @@ async def run_test(
     if not requests:
         raise DeliRunnerError("No requests found in collection")
 
-    report_path_resolved = _resolve_report_path(report_path)
     collection_name = Path(collection_path).stem
     return await _run_with_requests(
         requests=requests,
         config=config,
-        report_path=report_path_resolved,
+        report_path=_resolve_report_path(report_path),
         collection_name=collection_name,
         live=live,
         junit_path=junit_path,
@@ -396,24 +355,16 @@ async def run_jmeter_test(
     config_override: RunConfig | None = None,
 ) -> AggregateMetrics:
     """Load JMeter JMX HTTP samplers and run the configured scenario."""
-    if config_override is not None:
-        config = config_override
-    elif config_path is not None:
-        config = load_config(config_path)
-    else:
-        raise DeliRunnerError(
-            "Either config path (-f) or config overrides (--users, --duration, etc.) required"
-        )
+    config = _resolve_run_config(config_path, config_override)
     requests = load_jmx(jmeter_path, env_override=env_override or None)
     if not requests:
         raise DeliRunnerError("No HTTP samplers found in JMeter JMX file")
 
-    report_path_resolved = _resolve_report_path(report_path)
     collection_name = Path(jmeter_path).stem
     return await _run_with_requests(
         requests=requests,
         config=config,
-        report_path=report_path_resolved,
+        report_path=_resolve_report_path(report_path),
         collection_name=collection_name,
         live=live,
         junit_path=junit_path,
@@ -438,20 +389,24 @@ def _test_mode_config() -> RunConfig:
 
 
 def _confirm_continue_after_preflight_issue(message: str) -> bool:
-    """Ask whether to continue after a recoverable Postman preflight issue."""
+    """Ask whether to continue after a recoverable preflight issue."""
     if not sys.stdin.isatty():
         raise DeliRunnerError(f"{message}. Refusing to continue in non-interactive mode")
     answer = input("Continue with HTTP verification despite this issue? [y/N]: ").strip().lower()
     return answer in {"y", "yes"}
 
 
-def _print_unresolved_variables(
-    console: Console,
-    unresolved: dict[str, list[str]],
-) -> None:
+def _check_variables(console: Console, source: str, unresolved: dict[str, list[str]]) -> None:
+    if not unresolved:
+        console.print(f"[green]Variables OK[/green]: all {source} variables resolved")
+        return
+
     console.print("[yellow]Variables unresolved[/yellow]")
     for request_name, names in unresolved.items():
-        console.print(f"  - {request_name}: {', '.join(names)}")
+        console.print(f"  - {request_name}: {', '.join(names)}", markup=False)
+    message = f"Some {source} variables could not be resolved"
+    if not _confirm_continue_after_preflight_issue(message):
+        raise DeliRunnerError(f"Unresolved {source} variables: {unresolved}")
 
 
 def _load_requests_for_test_mode(
@@ -501,41 +456,30 @@ def _load_requests_for_test_mode(
         requests,
         ignore_variables=produced_runtime_variables(requests) | data_columns(),
     )
-    if unresolved:
-        _print_unresolved_variables(console, unresolved)
-        message = "Some Postman variables could not be resolved"
-        if not _confirm_continue_after_preflight_issue(message):
-            raise DeliRunnerError(f"Unresolved Postman variables: {unresolved}")
-    else:
-        console.print("[green]Variables OK[/green]: all Postman variables resolved")
-
-    console.print("[cyan]HTTP verification[/cyan]: 5 users, 1 iteration per user")
+    _check_variables(console, "Postman", unresolved)
     return requests
 
 
-async def run_postman_test_mode(
-    collection_path: str | Path,
+async def _verify_requests(
+    requests: list[ParsedRequest],
+    source_path: str | Path,
     report_path: str | Path,
-    env_override: dict[str, str] | None = None,
-    environment_path: str | Path | None = None,
-    live: bool = True,
-    junit_path: str | Path | None = None,
-    json_path: str | Path | None = None,
+    console: Console,
+    *,
+    live: bool,
+    junit_path: str | Path | None,
+    json_path: str | Path | None,
 ) -> AggregateMetrics:
-    """Read collection/environment and verify targets with a 5-user one-iteration run."""
-    console = Console()
-    requests = _load_requests_for_test_mode(
-        collection_path=collection_path,
-        env_override=env_override or None,
-        environment_path=environment_path,
-        console=console,
+    """Run the same HTTP checks and failure rules after either file preflight."""
+    config = _test_mode_config()
+    console.print(
+        f"[cyan]HTTP verification[/cyan]: {config.users} users, {config.iterations} iteration per user"
     )
-
     agg = await _run_with_requests(
         requests=requests,
-        config=_test_mode_config(),
+        config=config,
         report_path=_resolve_report_path(report_path),
-        collection_name=f"{Path(collection_path).stem} test",
+        collection_name=f"{Path(source_path).stem} test",
         live=live,
         junit_path=junit_path,
         json_path=json_path,
@@ -560,6 +504,35 @@ async def run_postman_test_mode(
         f"error_rate={agg.error_rate_pct:.2f}%"
     )
     return agg
+
+
+async def run_postman_test_mode(
+    collection_path: str | Path,
+    report_path: str | Path,
+    env_override: dict[str, str] | None = None,
+    environment_path: str | Path | None = None,
+    live: bool = True,
+    junit_path: str | Path | None = None,
+    json_path: str | Path | None = None,
+) -> AggregateMetrics:
+    """Read collection/environment and verify targets with a 5-user one-iteration run."""
+    console = Console()
+    requests = _load_requests_for_test_mode(
+        collection_path=collection_path,
+        env_override=env_override or None,
+        environment_path=environment_path,
+        console=console,
+    )
+
+    return await _verify_requests(
+        requests,
+        collection_path,
+        report_path,
+        console,
+        live=live,
+        junit_path=junit_path,
+        json_path=json_path,
+    )
 
 
 def _load_jmeter_requests_for_test_mode(
@@ -586,15 +559,7 @@ def _load_jmeter_requests_for_test_mode(
             for key, names in unresolved.items()
             if set(names) - columns
         }
-    if unresolved:
-        _print_unresolved_variables(console, unresolved)
-        message = "Some JMeter variables could not be resolved"
-        if not _confirm_continue_after_preflight_issue(message):
-            raise DeliRunnerError(f"Unresolved JMeter variables: {unresolved}")
-    else:
-        console.print("[green]Variables OK[/green]: all JMeter variables resolved")
-
-    console.print("[cyan]HTTP verification[/cyan]: 5 users, 1 iteration per user")
+    _check_variables(console, "JMeter", unresolved)
     return requests
 
 
@@ -614,35 +579,15 @@ async def run_jmeter_test_mode(
         console=console,
     )
 
-    agg = await _run_with_requests(
-        requests=requests,
-        config=_test_mode_config(),
-        report_path=_resolve_report_path(report_path),
-        collection_name=f"{Path(jmeter_path).stem} test",
+    return await _verify_requests(
+        requests,
+        jmeter_path,
+        report_path,
+        console,
         live=live,
         junit_path=junit_path,
         json_path=json_path,
-        http2=False,
     )
-    if agg.total_requests == 0:
-        raise DeliRunnerError("Test mode did not record any requests")
-    if agg.failed_requests > 0:
-        status_summary = ", ".join(
-            f"{status}={count}" for status, count in sorted(agg.status_code_counts.items())
-        )
-        console.print(
-            f"[red]HTTP verification failed[/red]: {agg.failed_requests}/{agg.total_requests} "
-            f"request(s) failed ({status_summary})"
-        )
-        raise DeliRunnerError(
-            f"Test mode failed: {agg.failed_requests}/{agg.total_requests} requests failed"
-            + (f" ({status_summary})" if status_summary else "")
-        )
-    console.print(
-        f"[green]HTTP verification OK[/green]: {agg.total_requests} request(s), "
-        f"error_rate={agg.error_rate_pct:.2f}%"
-    )
-    return agg
 
 
 async def run_manual_test(
@@ -660,22 +605,14 @@ async def run_manual_test(
     """
     from .manual import build_manual_requests, manual_report_name
 
-    if config_override is not None:
-        config = config_override
-    elif config_path is not None:
-        config = load_config(config_path)
-    else:
-        raise DeliRunnerError(
-            "Either config path (-f) or config overrides (--users, --duration, etc.) required"
-        )
+    config = _resolve_run_config(config_path, config_override)
     requests = build_manual_requests(manual_url)
-    report_path_resolved = _resolve_report_path(report_path)
     collection_name = manual_report_name(manual_url)
 
     return await _run_with_requests(
         requests=requests,
         config=config,
-        report_path=report_path_resolved,
+        report_path=_resolve_report_path(report_path),
         collection_name=collection_name,
         live=live,
         junit_path=junit_path,

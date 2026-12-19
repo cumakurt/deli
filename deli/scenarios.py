@@ -6,19 +6,11 @@ import asyncio
 import time
 
 from .config import parse_stages
-from .engine import Pacer, create_client, pacing, run_worker
+from .engine import Pacer, create_client, pacing, run_worker, worker_semaphore
 from .models import ParsedRequest, RequestResult, RunConfig
 
 # Ramp loop interval (seconds). Lower = finer ramp, less delay; 0.02 keeps CPU low.
 RAMP_POLL_SEC = 0.02
-# Maximum in-flight requests multiplier (per user count)
-MAX_IN_FLIGHT_MULTIPLIER = 2
-# Minimum in-flight request limit
-MIN_IN_FLIGHT_LIMIT = 50
-# Maximum in-flight request limit
-MAX_IN_FLIGHT_LIMIT = 1000
-# Default HTTP client timeout
-DEFAULT_HTTP_TIMEOUT = 30.0
 
 
 def _compute_active_users_for_scenario(
@@ -145,13 +137,10 @@ async def _run_scenario(
     peak_users = (
         config.users + config.spike_users if config.scenario.value == "spike" else config.users
     )
-    max_in_flight = min(
-        MAX_IN_FLIGHT_LIMIT, max(peak_users * MAX_IN_FLIGHT_MULTIPLIER, MIN_IN_FLIGHT_LIMIT)
-    )
-    semaphore = asyncio.Semaphore(max_in_flight)
+    semaphore = worker_semaphore(peak_users)
 
     async with (
-        await create_client(http2=http2, timeout=DEFAULT_HTTP_TIMEOUT) as client,
+        await create_client(http2=http2) as client,
         asyncio.TaskGroup() as tasks,
     ):
         watcher = tasks.create_task(wait_for_shutdown())
